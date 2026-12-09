@@ -1,11 +1,13 @@
+import dataclasses
 import logging
 import os
 import pathlib
-from typing import Any
+from typing import Any, Literal
 
 import jax.numpy as jnp
 
 import openpi.models.model as _model
+import openpi.models.pi0 as _pi0
 import openpi.models.rtc as _rtc
 import openpi.policies.policy as _policy
 import openpi.shared.download as download
@@ -25,6 +27,8 @@ def create_trained_policy(
     norm_stats: dict[str, transforms.NormStats] | None = None,
     pytorch_device: str | None = None,
     rtc_config: _rtc.RTCConfig | None = None,
+    max_token_len: int | None = None,
+    paligemma_fp8: Literal["off", "mlp", "all"] | None = None,
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
 
@@ -66,6 +70,19 @@ def create_trained_policy(
                 "Legacy EE checkpoint at %s has no assets/ee_schema.json; verifying 18D/20D norm_stats only.",
                 checkpoint_dir,
             )
+    if max_token_len is not None:
+        if max_token_len <= 0:
+            raise ValueError(f"max_token_len must be positive, got {max_token_len}")
+        logging.info(
+            "Overriding inference max_token_len: %d -> %d",
+            train_config.model.max_token_len,
+            max_token_len,
+        )
+        train_config = dataclasses.replace(
+            train_config,
+            model=dataclasses.replace(train_config.model, max_token_len=max_token_len),
+        )
+
     data_config = train_config.data.create(
         train_config.assets_dirs, train_config.model, **({"load_stats": False} if ee else {})
     )
@@ -114,6 +131,16 @@ def create_trained_policy(
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
         model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
+        fp8_mode = paligemma_fp8 if paligemma_fp8 is not None else os.environ.get("OPENPI_PALIGEMMA_FP8", "off")
+        fp8_mode = fp8_mode.strip().lower()
+        if fp8_mode in ("1", "true", "yes"):
+            fp8_mode = "mlp"
+        elif fp8_mode in ("0", "false", "no", ""):
+            fp8_mode = "off"
+        if fp8_mode != "off":
+            if not isinstance(model, _pi0.Pi0):
+                raise ValueError(f"paligemma_fp8={fp8_mode!r} is only supported for JAX Pi0/Pi0.5 models")
+            model.enable_paligemma_mxfp8(mode=fp8_mode)  # type: ignore[arg-type]
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:
         try:

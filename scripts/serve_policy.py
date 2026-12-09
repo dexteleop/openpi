@@ -2,6 +2,7 @@ import dataclasses
 import enum
 import logging
 import socket
+from typing import Literal
 
 import tyro
 
@@ -89,6 +90,14 @@ class Args:
     # Real-Time Chunking settings.
     rtc: RTCArgs = dataclasses.field(default_factory=RTCArgs)
 
+    # Optional inference-time override for prompt+state max_token_len (e.g. 96 for 14D joint pi05,
+    # 112 for 18D EE pi05) to trim unused zero-padding tokens without retraining.
+    max_token_len: int | None = None
+
+    # Optional Blackwell MXFP8 PTQ for PaliGemma-2B prefill ('off', 'mlp', 'all'; requires JAX >= 0.8).
+    # Action Expert and SigLIP remain in BF16.
+    paligemma_fp8: Literal["off", "mlp", "all"] | None = None
+
 
 # Default checkpoints that should be used for each environment.
 DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
@@ -112,7 +121,12 @@ DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
 
 
 def create_default_policy(
-    env: EnvMode, *, default_prompt: str | None = None, rtc_config: _rtc.RTCConfig | None = None
+    env: EnvMode,
+    *,
+    default_prompt: str | None = None,
+    rtc_config: _rtc.RTCConfig | None = None,
+    max_token_len: int | None = None,
+    paligemma_fp8: Literal["off", "mlp", "all"] | None = None,
 ) -> _policy.Policy:
     """Create a default policy for the given environment."""
     if checkpoint := DEFAULT_CHECKPOINT.get(env):
@@ -121,6 +135,8 @@ def create_default_policy(
             checkpoint.dir,
             default_prompt=default_prompt,
             rtc_config=rtc_config,
+            max_token_len=max_token_len,
+            paligemma_fp8=paligemma_fp8,
         )
     raise ValueError(f"Unsupported environment mode: {env}")
 
@@ -135,9 +151,17 @@ def create_policy(args: Args) -> _policy.Policy:
                 args.policy.dir,
                 default_prompt=args.default_prompt,
                 rtc_config=rtc_config,
+                max_token_len=args.max_token_len,
+                paligemma_fp8=args.paligemma_fp8,
             )
         case Default():
-            return create_default_policy(args.env, default_prompt=args.default_prompt, rtc_config=rtc_config)
+            return create_default_policy(
+                args.env,
+                default_prompt=args.default_prompt,
+                rtc_config=rtc_config,
+                max_token_len=args.max_token_len,
+                paligemma_fp8=args.paligemma_fp8,
+            )
 
 
 def main(args: Args) -> None:

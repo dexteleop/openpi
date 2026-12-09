@@ -1,4 +1,5 @@
 import logging
+from typing import Literal
 
 import einops
 import flax.nnx as nnx
@@ -8,6 +9,7 @@ import jax.numpy as jnp
 from typing_extensions import override
 
 from openpi.models import model as _model
+from openpi.models import mxfp8 as _mxfp8
 from openpi.models import pi0_config
 from openpi.models import rtc as _rtc
 import openpi.models.gemma as _gemma
@@ -109,6 +111,93 @@ class Pi0(_model.BaseModel):
 
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
+        self._paligemma_mxfp8_mode: Literal["off", "mlp", "all"] = "off"
+
+    def enable_paligemma_mxfp8(self, mode: Literal["mlp", "all"] = "mlp") -> None:
+        """Pre-quantize PaliGemma-2B weights to Blackwell MXFP8 (block=32) for faster prefill inference.
+
+        Action Expert (300M), SigLIP, Attention, and Norms remain in BF16. Original BF16 PaliGemma
+        weights are replaced with 0-byte placeholders so GPU VRAM usage drops by ~1.75–2.0 GB.
+        Call after loading checkpoint weights and before JIT-compiling `sample_actions`.
+        """
+        if mode not in ("mlp", "all"):
+            raise ValueError(f"Unsupported paligemma MXFP8 mode: {mode!r} (expected 'mlp' or 'all')")
+        if not _mxfp8.supports_mxfp8():
+            raise RuntimeError(
+                f"Paligemma MXFP8 requires JAX >= 0.8 with `jax.nn.scaled_matmul` and `float8_e8m0fnu`, "
+                f"but found jax {jax.__version__}."
+            )
+        llm_state = nnx.state(self.PaliGemma.llm)
+        layers = llm_state["layers"]
+        mlp_p = layers["mlp"]
+        if "gating_einsum_lora_a" in mlp_p:
+            raise ValueError("enable_paligemma_mxfp8 is only supported for non-LoRA PaliGemma weights")
+
+        wg = mlp_p["gating_einsum"].value  # [L, 2, D, H_mlp]
+        depth = wg.shape[0]
+        empty = jnp.empty((depth, 0), dtype=jnp.bfloat16)
+
+        wg_q, wg_s = _mxfp8.quantize_mxfp8_weight_kn(wg)
+        mlp_p["gating_einsum"].value = empty
+        del wg
+        self._mxfp8_wg_q = nnx.Param(wg_q)
+        self._mxfp8_wg_s = nnx.Param(wg_s)
+
+        wl = mlp_p["linear"].value  # [L, H_mlp, D]
+        wl_q, wl_s = _mxfp8.quantize_mxfp8_weight_kn(wl)
+        mlp_p["linear"].value = empty
+        del wl
+        self._mxfp8_wl_q = nnx.Param(wl_q)
+        self._mxfp8_wl_s = nnx.Param(wl_s)
+
+        if mode == "all":
+            attn_p = layers["attn"]
+            if "lora_a" in attn_p["q_einsum"]:
+                raise ValueError("enable_paligemma_mxfp8(mode='all') does not support LoRA attention weights")
+            wq = attn_p["q_einsum"]["w"].value  # [L, N, D, H]
+            wkv = attn_p["kv_einsum"]["w"].value  # [L, 2, K, D, H]
+            wo = attn_p["attn_vec_einsum"]["w"].value  # [L, N, H, D]
+            wq_kn = jnp.transpose(wq, (0, 2, 1, 3)).reshape(depth, wq.shape[2], -1)
+            wkv_kn = jnp.transpose(wkv, (0, 3, 1, 2, 4)).reshape(depth, wkv.shape[3], -1)
+            wo_kn = wo.reshape(depth, -1, wo.shape[3])
+            wq_q, wq_s = _mxfp8.quantize_mxfp8_weight_kn(wq_kn)
+            wkv_q, wkv_s = _mxfp8.quantize_mxfp8_weight_kn(wkv_kn)
+            wo_q, wo_s = _mxfp8.quantize_mxfp8_weight_kn(wo_kn)
+            self._mxfp8_wq_q = nnx.Param(wq_q)
+            self._mxfp8_wq_s = nnx.Param(wq_s)
+            self._mxfp8_wkv_q = nnx.Param(wkv_q)
+            self._mxfp8_wkv_s = nnx.Param(wkv_s)
+            self._mxfp8_wo_q = nnx.Param(wo_q)
+            self._mxfp8_wo_s = nnx.Param(wo_s)
+            attn_p["q_einsum"]["w"].value = empty
+            attn_p["kv_einsum"]["w"].value = empty
+            attn_p["attn_vec_einsum"]["w"].value = empty
+
+        nnx.update(self.PaliGemma.llm, llm_state)
+        self._paligemma_mxfp8_mode = mode
+        logger.info("Enabled PaliGemma-2B MXFP8 PTQ (mode=%s)", mode)
+
+    def _get_paligemma_mxfp8_params(self):
+        if self._paligemma_mxfp8_mode == "off":
+            return None
+        mlp_t = (
+            self._mxfp8_wg_q.value,
+            self._mxfp8_wg_s.value,
+            self._mxfp8_wl_q.value,
+            self._mxfp8_wl_s.value,
+        )
+        if self._paligemma_mxfp8_mode == "all":
+            attn_t = (
+                self._mxfp8_wq_q.value,
+                self._mxfp8_wq_s.value,
+                self._mxfp8_wkv_q.value,
+                self._mxfp8_wkv_s.value,
+                self._mxfp8_wo_q.value,
+                self._mxfp8_wo_s.value,
+            )
+        else:
+            attn_t = None
+        return (attn_t, mlp_t)
 
     @at.typecheck
     def embed_prefix(
@@ -118,19 +207,40 @@ class Pi0(_model.BaseModel):
         ar_mask = []
         tokens = []
         # embed images
-        for name in obs.images:
-            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
-
-            tokens.append(image_tokens)
-            input_mask.append(
-                einops.repeat(
-                    obs.image_masks[name],
-                    "b -> b s",
-                    s=image_tokens.shape[1],
+        image_names = list(obs.images.keys())
+        if (
+            _gemma._env_flag("OPENPI_STACK_CAMS", default=True)  # noqa: SLF001
+            and len(image_names) > 1
+            and len({obs.images[n].shape for n in image_names}) == 1
+        ):
+            stacked_images = jnp.concatenate([obs.images[n] for n in image_names], axis=0)
+            stacked_tokens, _ = self.PaliGemma.img(stacked_images, train=False)
+            split_tokens = jnp.split(stacked_tokens, len(image_names), axis=0)
+            for name, image_tokens in zip(image_names, split_tokens, strict=True):
+                tokens.append(image_tokens)
+                input_mask.append(
+                    einops.repeat(
+                        obs.image_masks[name],
+                        "b -> b s",
+                        s=image_tokens.shape[1],
+                    )
                 )
-            )
-            # image tokens attend to each other
-            ar_mask += [False] * image_tokens.shape[1]
+                # image tokens attend to each other
+                ar_mask += [False] * image_tokens.shape[1]
+        else:
+            for name in image_names:
+                image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+
+                tokens.append(image_tokens)
+                input_mask.append(
+                    einops.repeat(
+                        obs.image_masks[name],
+                        "b -> b s",
+                        s=image_tokens.shape[1],
+                    )
+                )
+                # image tokens attend to each other
+                ar_mask += [False] * image_tokens.shape[1]
 
         # add language (aka tokenized inputs)
         if obs.tokenized_prompt is not None:
@@ -152,6 +262,8 @@ class Pi0(_model.BaseModel):
         # [b] drives the whole chunk at one timestep; [b, ah] drives each token separately
         # (RTC trained mode pins the prefix at timestep 0).
         timestep: at.Float[at.Array, " b"] | at.Float[at.Array, "b ah"],
+        *,
+        compute_adarms: bool = True,
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
@@ -170,18 +282,23 @@ class Pi0(_model.BaseModel):
             ar_mask += [True]
 
         action_tokens = self.action_in_proj(noisy_actions)
-        # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
-        time_emb = posemb_sincos_nd(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
-        per_token_time = time_emb.ndim == 3
         if self.pi05:
-            # time MLP (for adaRMS)
-            time_emb = self.time_mlp_in(time_emb)
-            time_emb = nnx.swish(time_emb)
-            time_emb = self.time_mlp_out(time_emb)
-            time_emb = nnx.swish(time_emb)
             action_expert_tokens = action_tokens
-            adarms_cond = time_emb  # [b, emb] or [b, ah, emb]; RMSNorm handles both
+            if compute_adarms:
+                # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
+                time_emb = posemb_sincos_nd(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+                # time MLP (for adaRMS)
+                time_emb = self.time_mlp_in(time_emb)
+                time_emb = nnx.swish(time_emb)
+                time_emb = self.time_mlp_out(time_emb)
+                time_emb = nnx.swish(time_emb)
+                adarms_cond = time_emb  # [b, emb] or [b, ah, emb]; RMSNorm handles both
+            else:
+                adarms_cond = None
         else:
+            # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
+            time_emb = posemb_sincos_nd(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+            per_token_time = time_emb.ndim == 3
             # mix timestep + action information using an MLP (no adaRMS)
             time_tokens = (
                 time_emb if per_token_time else einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
@@ -304,11 +421,42 @@ class Pi0(_model.BaseModel):
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        _, kv_cache = self.PaliGemma.llm(
+            [prefix_tokens, None],
+            mask=prefix_attn_mask,
+            positions=positions,
+            mxfp8_params=self._get_paligemma_mxfp8_params(),
+        )
 
-        def velocity(x_t, timestep):
+        # Precompute pi05 adaRMS modulation tables for all discrete denoising timesteps once
+        # outside the denoising loop (index 0 = timestep 0.0 for RTC TRAINED hard prefix;
+        # indices 1..num_steps = the exact sequence of loop timesteps), avoiding re-reading
+        # the 226 MB adaRMS Dense weights on every denoising iteration.
+        use_precomp_adarms = (
+            self.pi05
+            and isinstance(num_steps, int)
+            and _gemma._env_flag("OPENPI_PRECOMP_ADARMS", default=True)  # noqa: SLF001
+        )
+        if use_precomp_adarms:
+            step_times = [0.0]
+            _t = 1.0
+            for _ in range(num_steps):
+                step_times.append(_t)
+                _t = _t + dt
+            all_times = jnp.asarray(step_times, dtype=jnp.float32)
+            time_emb_table = posemb_sincos_nd(
+                all_times, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0
+            )
+            time_emb_table = nnx.swish(self.time_mlp_out(nnx.swish(self.time_mlp_in(time_emb_table))))
+            pa_table, pf_table, fn_table = self.PaliGemma.llm(time_emb_table, method="precompute_adarms")
+        else:
+            pa_table = pf_table = fn_table = None
+
+        def velocity(x_t, timestep, adarms_mod=None):
             """Flow-matching velocity field at `x_t`. `timestep` is [b] or [b, ah]."""
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, timestep)
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+                observation, x_t, timestep, compute_adarms=(adarms_mod is None)
+            )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
             suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
@@ -332,13 +480,15 @@ class Pi0(_model.BaseModel):
                 positions=positions,
                 kv_cache=kv_cache,
                 adarms_cond=[None, adarms_cond],
+                adarms_mod=adarms_mod,
             )
             assert prefix_out is None
             return self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
         def step(carry):
-            x_t, time = carry
+            x_t, time, step_idx = carry
             timestep = jnp.broadcast_to(time, (batch_size,))
+            per_token_rtc = False
 
             if use_rtc and rtc_config.mode is _rtc.RTCMode.TRAINED:
                 if rtc_config.trained_prefix_noise:
@@ -348,17 +498,33 @@ class Pi0(_model.BaseModel):
                 else:
                     # Insert clean and say so, by driving those tokens at timestep 0.
                     pinned = prev_chunk
+                    per_token_rtc = True
                     timestep = jnp.where(
                         hard_prefix[..., 0], 0.0, jnp.broadcast_to(time, (batch_size, self.action_horizon))
                     )
                 x_t = jnp.where(hard_prefix, pinned, x_t)
+
+            if use_precomp_adarms:
+                idx = jnp.minimum(step_idx + 1, num_steps)
+                if per_token_rtc:
+                    hp_b = jnp.broadcast_to(hard_prefix, (batch_size, self.action_horizon, 1))
+                    pa_m = jnp.where(hp_b[None, ...], pa_table[:, 0][:, None, None, :], pa_table[:, idx][:, None, None, :])
+                    pf_m = jnp.where(hp_b[None, ...], pf_table[:, 0][:, None, None, :], pf_table[:, idx][:, None, None, :])
+                    fn_m = jnp.where(hp_b, fn_table[0][None, None, :], fn_table[idx][None, None, :])
+                else:
+                    pa_m = jnp.broadcast_to(pa_table[:, idx][:, None, :], (pa_table.shape[0], batch_size, pa_table.shape[-1]))
+                    pf_m = jnp.broadcast_to(pf_table[:, idx][:, None, :], (pf_table.shape[0], batch_size, pf_table.shape[-1]))
+                    fn_m = jnp.broadcast_to(fn_table[idx][None, :], (batch_size, fn_table.shape[-1]))
+                adarms_mod = ([None, pa_m], [None, pf_m], [None, fn_m])
+            else:
+                adarms_mod = None
 
             if use_rtc and rtc_config.mode is _rtc.RTCMode.GUIDED:
 
                 def clean_pred(x):
                     # x - t * v is the one-step extrapolation to the clean sample: with
                     # x_t = t * noise + (1 - t) * a and v_t ~= noise - a it recovers a.
-                    v_t = velocity(x, timestep)
+                    v_t = velocity(x, timestep, adarms_mod)
                     return x - time * v_t, v_t
 
                 x1_t, vjp_fn, v_t = jax.vjp(clean_pred, x_t, has_aux=True)
@@ -366,16 +532,16 @@ class Pi0(_model.BaseModel):
                 # dt is negative, so subtracting moves x_t *towards* the previous chunk.
                 v_t = v_t - _rtc.guidance_weight(time, rtc_config.max_guidance_weight) * correction
             else:
-                v_t = velocity(x_t, timestep)
+                v_t = velocity(x_t, timestep, adarms_mod)
 
-            return x_t + dt * v_t, time + dt
+            return x_t + dt * v_t, time + dt, step_idx + 1
 
         def cond(carry):
-            x_t, time = carry
+            x_t, time, _ = carry
             # robust to floating-point error
             return time >= -dt / 2
 
-        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
+        x_0, _, _ = jax.lax.while_loop(cond, step, (noise, jnp.float32(1.0), jnp.int32(0)))
 
         if use_rtc and rtc_config.mode is _rtc.RTCMode.TRAINED:
             # `step` pins at the top of each iteration, covering all but the last one.

@@ -312,7 +312,8 @@ def restore_params(
 
     with ocp.PyTreeCheckpointer() as ckptr:
         metadata = ckptr.metadata(params_path)
-        item = {"params": metadata["params"]}
+        item_metadata = metadata.item_metadata if hasattr(metadata, "item_metadata") else metadata
+        item = {"params": item_metadata["params"]}
 
         params = ckptr.restore(
             params_path,
