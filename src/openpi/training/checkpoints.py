@@ -13,6 +13,7 @@ import orbax.checkpoint.future as future
 
 from openpi.shared import array_typing as at
 import openpi.shared.normalize as _normalize
+from openpi.training import ee_assets
 import openpi.training.data_loader as _data_loader
 import openpi.training.utils as training_utils
 
@@ -74,6 +75,8 @@ def save_state(
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(directory / data_config.asset_id, norm_stats)
+            if data_config.ee_contract:
+                ee_assets.write_manifest(directory, data_config.ee_contract, norm_stats, data_config.asset_id, "jax")
 
     # Split params that can be used for inference into a separate item.
     with at.disable_typechecking():
@@ -92,7 +95,12 @@ def restore_state(
     data_loader: _data_loader.DataLoader,
     step: int | None = None,
 ) -> training_utils.TrainState:
-    del data_loader
+    data = data_loader.data_config()
+    if data.ee_contract:
+        saved_step = step if step is not None else checkpoint_manager.latest_step()
+        ee_assets.verify_manifest(
+            checkpoint_manager.directory / str(saved_step) / "assets", data.ee_contract, data.norm_stats
+        )
 
     with at.disable_typechecking():
         # Split params that can be used for inference into a separate item.

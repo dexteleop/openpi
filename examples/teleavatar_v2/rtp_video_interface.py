@@ -10,6 +10,8 @@ Test-only file writing lives in test.py.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import ctypes
 import logging
 import threading
 import time
@@ -31,6 +33,23 @@ except ImportError as exc:
     ) from exc
 
 
+def _pin_libgcc_unwinder() -> None:
+    """Keep libgcc's unwinder ahead of the one GStreamer drags in.
+
+    Gst.init() scans the plugin registry, which loads LLVM's libunwind.so.8 into
+    the global symbol scope; its _Unwind_Resume then shadows libgcc's. FastDDS
+    throws while opening its shared-memory transport, and unwinding with a
+    libunwind resume plus a libgcc personality routine segfaults inside
+    rcl_node_init -- so creating any rclpy Node after Gst.init() kills the
+    process. Loading libgcc_s globally first keeps that pairing consistent.
+    """
+    try:
+        ctypes.CDLL("libgcc_s.so.1", mode=ctypes.RTLD_GLOBAL)
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not preload libgcc_s: %s", exc)
+
+
+_pin_libgcc_unwinder()
 Gst.init(None)
 
 
@@ -56,6 +75,8 @@ class RTPH265VideoInterface:
         udp_buffer_size: int = 20_000_000,
         decoder: str = "nvh265dec max-display-delay=0",
         log_interval_s: float = 2.0,
+        frame_callback: Callable[[np.ndarray, float], None] | None = None,
+        packet_stats: bool = True,
     ):
         self.camera_name = camera_name
         self.port = port
@@ -63,6 +84,11 @@ class RTPH265VideoInterface:
         self.udp_buffer_size = udp_buffer_size
         self.decoder = decoder
         self.log_interval_s = log_interval_s
+        # Callback timestamps use time.monotonic(); the legacy cache uses wall time.
+        # frame_callback receives each owned RGB composite instead of the
+        # in-process split cache; keep it short, it runs on the appsink thread.
+        self.frame_callback = frame_callback
+        self.packet_stats = packet_stats
         self.split_regions = TELEAVATAR_SPLIT_REGIONS
         self.split_image_names = tuple(name for name, _box in self.split_regions)
 
@@ -78,8 +104,11 @@ class RTPH265VideoInterface:
         self._eos_or_error = threading.Event()
         self._stop_requested = False
 
+        self._conversion_errors = 0
         self._frame_count = 0
         self._rtp_packet_count = 0
+        self.pts_misses = 0
+        self._first_encoded_at = None
         self._h265_buffer_count = 0
         self._stats_start_time: Optional[float] = None
         self._last_log_time = time.monotonic()
@@ -157,15 +186,17 @@ class RTPH265VideoInterface:
             return True
 
         self.logger.error(
-            "Timeout waiting for video after %.1fs: rtp_packets=%d h265_buffers=%d",
+            "Timeout waiting for video after %.1fs: rtp_packets=%s h265_buffers=%d",
             timeout,
-            self._rtp_packet_count,
+            self._rtp_packet_count if self.packet_stats else "probe disabled",
             self._h265_buffer_count,
         )
         return False
 
     def get_observation(self) -> Optional[dict]:
         """Return current image observation, or None before the first frame."""
+        if self.frame_callback is not None:
+            raise RuntimeError("Image cache unavailable in frame_callback mode")
         with self.lock:
             if self.camera_name not in self.latest_images:
                 return None
@@ -173,20 +204,33 @@ class RTPH265VideoInterface:
 
     def get_latest_image(self) -> Optional[np.ndarray]:
         """Return the latest composite RGB image."""
+        if self.frame_callback is not None:
+            raise RuntimeError("Image cache unavailable in frame_callback mode")
         with self.lock:
             image = self.latest_images.get(self.camera_name)
             return None if image is None else image.copy()
 
     def get_latest_images(self) -> Dict[str, np.ndarray]:
         """Return all latest images, including the composite and split crops."""
+        if self.frame_callback is not None:
+            raise RuntimeError("Image cache unavailable in frame_callback mode")
         with self.lock:
             return {name: image.copy() for name, image in self.latest_images.items()}
 
     def get_latest_images_with_timestamps(self) -> tuple[Dict[str, np.ndarray], Dict[str, float]]:
         """Return latest image copies and their receive timestamps."""
+        if self.frame_callback is not None:
+            raise RuntimeError("Image cache unavailable in frame_callback mode")
         with self.lock:
             images = {name: image.copy() for name, image in self.latest_images.items()}
             return images, dict(self.image_timestamps)
+
+    def get_image_timestamps(self) -> Dict[str, float]:
+        """Return receive timestamps without copying the decoded image buffers."""
+        if self.frame_callback is not None:
+            raise RuntimeError("Image cache unavailable in frame_callback mode")
+        with self.lock:
+            return dict(self.image_timestamps)
 
     def has_initial_frame(self) -> bool:
         return self._first_frame.is_set()
@@ -200,8 +244,11 @@ class RTPH265VideoInterface:
         return self._eos_or_error.wait(timeout=timeout)
 
     def _reset_runtime_state(self) -> None:
+        self._conversion_errors = 0
         self._frame_count = 0
         self._rtp_packet_count = 0
+        self.pts_misses = 0
+        self._first_encoded_at = None
         self._h265_buffer_count = 0
         self._stats_start_time = None
         self._last_log_time = time.monotonic()
@@ -217,9 +264,12 @@ class RTPH265VideoInterface:
             "encoding-name=H265,"
             f"payload={self.payload}"
         )
+        # The per-packet Python handoff probe is optional: under load it competes
+        # with udpsrc for the GIL and can let the socket buffer overflow.
+        rtp_probe = "! identity name=rtp_probe signal-handoffs=true silent=true " if self.packet_stats else ""
         decode = (
             f"udpsrc port={self.port} buffer-size={self.udp_buffer_size} caps=\"{caps}\" "
-            "! identity name=rtp_probe signal-handoffs=true silent=true "
+            f"{rtp_probe}"
             "! rtph265depay "
             "! h265parse config-interval=-1 disable-passthrough=true "
             "! video/x-h265,stream-format=byte-stream,alignment=au "
@@ -264,22 +314,45 @@ class RTPH265VideoInterface:
         out_buffer = sample.get_buffer()
         out_pts = out_buffer.pts if out_buffer is not None else Gst.CLOCK_TIME_NONE
 
+        decode_start = self._update_decode_latency(out_pts, decoded_at)
+        if self.frame_callback is not None and decode_start is None and self._frame_count:
+            self.pts_misses += 1
+            if self.pts_misses == 1 or self.pts_misses % 100 == 0:
+                self.logger.warning("Dropping unmatched RTP decoded PTS %s (total %d)", out_pts, self.pts_misses)
+            return Gst.FlowReturn.OK
+
         try:
             frame = _sample_to_rgb(sample)
         except Exception:
-            self.logger.exception("Failed to convert decoded sample to RGB")
+            self._conversion_errors += 1
+            self.logger.exception("Failed to convert decoded sample to RGB (consecutive failures=%d)", self._conversion_errors)
+            if self._conversion_errors >= 3:
+                self._eos_or_error.set()
+                return Gst.FlowReturn.ERROR
             return Gst.FlowReturn.OK
 
-        split_frames = self._split_frame(frame)
-        self._update_decode_latency(out_pts, decoded_at)
+        self._conversion_errors = 0
 
-        timestamp = time.time()
-        with self.lock:
-            self.latest_images[self.camera_name] = frame
-            self.image_timestamps[self.camera_name] = timestamp
-            for name, split_frame in split_frames.items():
-                self.latest_images[name] = split_frame
-                self.image_timestamps[name] = timestamp
+        if decode_start is None and self._frame_count == 0:
+            # Some decoders rewrite the first PTS. The first encoded arrival is
+            # a conservative receive time even after a long decoder startup.
+            decode_start = self._first_encoded_at
+        timestamp = time.time() - (decoded_at - decode_start if decode_start is not None else 0.0)
+        if self.frame_callback is not None:
+            try:
+                self.frame_callback(frame, decode_start if decode_start is not None else decoded_at)
+            except Exception:
+                self.logger.exception("RTP frame callback failed")
+                self._eos_or_error.set()
+                return Gst.FlowReturn.ERROR
+        else:
+            split_frames = self._split_frame(frame)
+            with self.lock:
+                self.latest_images[self.camera_name] = frame
+                self.image_timestamps[self.camera_name] = timestamp
+                for name, split_frame in split_frames.items():
+                    self.latest_images[name] = split_frame
+                    self.image_timestamps[name] = timestamp
 
         now = time.monotonic()
         self._frame_count += 1
@@ -291,18 +364,22 @@ class RTPH265VideoInterface:
         self._rtp_packet_count += 1
 
     def _on_h265_buffer(self, _identity: Gst.Element, buffer: Gst.Buffer) -> None:
+        received_at = time.monotonic()
+        if self._first_encoded_at is None:
+            self._first_encoded_at = received_at
         self._h265_buffer_count += 1
         pts = buffer.pts
         if pts != Gst.CLOCK_TIME_NONE:
-            self._decode_start_times[pts] = time.monotonic()
+            self._decode_start_times[pts] = received_at
             # evict oldest; entries for dropped frames are never popped
             while len(self._decode_start_times) > 512:
                 del self._decode_start_times[next(iter(self._decode_start_times))]
 
-    def _update_decode_latency(self, pts: int, decoded_at: float) -> None:
+    def _update_decode_latency(self, pts: int, decoded_at: float) -> float | None:
         start = self._decode_start_times.pop(pts, None)
         if start is not None:
             self._latest_decode_latency_ms = max(0.0, (decoded_at - start) * 1000.0)
+        return start
 
     def _split_frame(self, frame: np.ndarray) -> Dict[str, np.ndarray]:
         height, width = frame.shape[:2]
@@ -333,11 +410,11 @@ class RTPH265VideoInterface:
 
         latency = "n/a" if self._latest_decode_latency_ms is None else f"{self._latest_decode_latency_ms:.1f} ms"
         self.logger.info(
-            "camera=%s frames=%d rtp_packets=%d h265_buffers=%d shape=%s fps=%.2f "
+            "camera=%s frames=%d rtp_packets=%s h265_buffers=%d shape=%s fps=%.2f "
             "overall_fps=%.2f decode_latency=%s",
             self.camera_name,
             self._frame_count,
-            self._rtp_packet_count,
+            self._rtp_packet_count if self.packet_stats else "probe disabled",
             self._h265_buffer_count,
             tuple(frame.shape),
             interval_fps,

@@ -81,8 +81,18 @@ def make_att_2d_masks(pad_masks, att_masks):
     return att_2d_masks & pad_2d_masks
 
 
+def validate_pytorch_config(config):
+    if getattr(config, "rtc_training_max_delay", 0) > 0:
+        raise ValueError("rtc_training_max_delay > 0 requires the JAX trainer scripts/train.py")
+    for field in ("paligemma_variant", "action_expert_variant"):
+        variant = getattr(config, field, "")
+        if "lora" in variant:
+            raise ValueError(f"PyTorch does not implement Gemma LoRA ({field}={variant}). Use scripts/train.py.")
+
+
 class PI0Pytorch(nn.Module):
     def __init__(self, config):
+        validate_pytorch_config(config)
         super().__init__()
         self.config = config
         self.pi05 = config.pi05

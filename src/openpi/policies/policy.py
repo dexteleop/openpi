@@ -1,6 +1,8 @@
 from collections.abc import Sequence
+import dataclasses
 import logging
 import pathlib
+import threading
 import time
 from typing import Any, TypeAlias
 
@@ -73,14 +75,29 @@ class Policy(BasePolicy):
         self._pytorch_device = pytorch_device
 
         self._rtc_config = rtc_config
+        if rtc_config is not None:
+            self._metadata = {**self._metadata, "rtc_enabled": True, "rtc_mode": rtc_config.mode.name}
         # Last chunk returned, in raw model space (guidance has to happen there), so the
         # client never round-trips actions back, plus the delta-action anchor it was encoded
         # against (None for policies whose actions are already absolute).
         self._rtc_prev_chunk: np.ndarray | None = None
-        self._rtc_prev_anchor: np.ndarray | None = None
+        self._rtc_prev_anchor: Any | None = None
         self._rtc_chunk_id = 0
-        self._rtc_normalize = next((t for t in self._input_transforms if isinstance(t, _transforms.Normalize)), None)
+        self._infer_lock = threading.Lock()
+        self._rtc_normalize = None
+        self._rtc_unnormalize = None
+        if rtc_config is not None:
+            normalize = next((t for t in transforms if isinstance(t, _transforms.Normalize)), None)
+            if normalize is not None and normalize.norm_stats and "actions" in normalize.norm_stats:
+                stats = {"actions": normalize.norm_stats["actions"]}
+                self._rtc_normalize = dataclasses.replace(normalize, norm_stats=stats)
+                self._rtc_unnormalize = _transforms.Unnormalize(stats, use_quantiles=normalize.use_quantiles)
         self._rtc_logged_anchor = False
+        # Transforms whose actions are not plain vector offsets (e.g. SE(3) pose actions)
+        # move the previous chunk into the current frame themselves.
+        self._rtc_reanchor_transform = next(
+            (t for t in self._input_transforms if isinstance(t, _transforms.RTCActionReanchor)), None
+        )
 
         if self._is_pytorch_model:
             if rtc_config is not None:
@@ -109,6 +126,13 @@ class Policy(BasePolicy):
         request = {k: inputs.pop(k) for k in list(inputs) if k.startswith("rtc/")}
         if not request or self._rtc_config is None:
             return None
+        delay = int(request.get(RTC_INFERENCE_DELAY, 0))
+        limit = getattr(self._model, "rtc_training_max_delay", 0)
+        if delay < 0 or int(request.get(RTC_PREFIX_START, 0)) < 0 or int(request.get(RTC_EXECUTION_HORIZON, 0)) < 0:
+            raise ValueError("RTC delay, prefix start and execution horizon must be nonnegative")
+        if limit and delay > limit:
+            logger.error("RTC requested delay %d exceeds training maximum %d", delay, limit)
+            raise ValueError(f"RTC delay {delay} exceeds rtc_training_max_delay={limit}")
         prev_chunk_id = int(request.get(RTC_PREV_CHUNK_ID, 0))
         if prev_chunk_id == 0:  # nothing executing yet: sample unconstrained
             return None
@@ -123,15 +147,23 @@ class Policy(BasePolicy):
             "execution_horizon": int(request.get(RTC_EXECUTION_HORIZON, self._model.action_horizon)),
         }
 
-    def _rtc_anchor(self, inputs: dict) -> np.ndarray | None:
-        """The delta-action anchor for this observation, in normalized action units.
+    def _rtc_anchor(self, inputs: dict) -> Any | None:
+        """Return the action frame for this observation.
 
         Walks the input transforms so each sees the data in its own frame, and stops at the
-        first one that declares an anchor. Returns None when the actions are absolute, which
-        is when no re-anchoring is needed.
+        first one that declares an anchor. Transform-specific anchors use their own raw units;
+        generic delta anchors are converted to normalized action units. Returns None when the
+        actions are absolute, which is when no re-anchoring is needed.
         """
         data = inputs
         for transform in self._input_transforms:
+            if isinstance(transform, _transforms.RTCActionReanchor):
+                anchor = transform.rtc_action_anchor(data)
+                if anchor is not None:
+                    if not self._rtc_logged_anchor:
+                        self._rtc_logged_anchor = True
+                        logger.info("RTC: transform-specific action re-anchoring via %s", type(transform).__name__)
+                    return anchor
             if isinstance(transform, _transforms.DeltaActionAnchor):
                 anchor = transform.delta_action_anchor(data)
                 if anchor is not None:
@@ -144,7 +176,27 @@ class Policy(BasePolicy):
             data = transform(data)
         return None
 
-    def _rtc_sample_kwargs(self, request: dict[str, int] | None, anchor: np.ndarray | None) -> dict[str, Any]:
+    def _rtc_normalize_actions(self, actions: np.ndarray) -> np.ndarray:
+        """Normalize the action dimensions covered by the action norm stats.
+
+        Model actions may be padded beyond the dataset action dimensions. Normalize only the
+        dimensions with statistics and preserve the padding exactly as returned by the model.
+        """
+        values = np.asarray(actions)
+        if self._rtc_normalize is None or self._rtc_normalize.norm_stats is None:
+            return values
+        stats = self._rtc_normalize.norm_stats["actions"]
+        norm_dim = np.asarray(stats.mean).shape[-1]
+        normalized = np.array(values, copy=True)
+        normalized[..., :norm_dim] = self._rtc_normalize({"actions": values[..., :norm_dim]})["actions"]
+        return normalized
+
+    def _rtc_unnormalize_actions(self, actions: np.ndarray) -> np.ndarray:
+        if self._rtc_unnormalize is None:
+            return np.asarray(actions)
+        return np.asarray(self._rtc_unnormalize({"actions": np.asarray(actions)})["actions"])
+
+    def _rtc_sample_kwargs(self, request: dict[str, int] | None, anchor: Any | None) -> dict[str, Any]:
         """Build the RTC arguments to `sample_actions` from a client request."""
         if self._rtc_config is None:
             return {}
@@ -158,6 +210,7 @@ class Policy(BasePolicy):
                 request["prefix_start"],
                 len(self._rtc_prev_chunk),
             )
+            kwargs["prefix_valid_length"] = jnp.asarray(0, dtype=jnp.int32)
             return kwargs
         # Left-align: the client has executed `prefix_start` steps of the previous chunk, so
         # its step `prefix_start + k` and the new chunk's step `k` are the same control step.
@@ -167,12 +220,19 @@ class Policy(BasePolicy):
         valid = len(prev) - start
         aligned = np.zeros_like(prev)
         aligned[:valid] = prev[start:]
-        if self._rtc_prev_anchor is not None and anchor is not None:
+        if self._rtc_reanchor_transform is not None and self._rtc_prev_anchor is not None and anchor is not None:
+            # Non-additive actions (e.g. relative SE(3) poses) are moved by the transform in its
+            # raw units, so leave model space, re-anchor, and normalize again.
+            previous_actions = self._rtc_unnormalize_actions(aligned[:valid])
+            reanchored = self._rtc_reanchor_transform.rtc_reanchor(previous_actions, self._rtc_prev_anchor, anchor)
+            aligned[:valid] = self._rtc_normalize_actions(reanchored)
+        elif self._rtc_prev_anchor is not None and anchor is not None:
             # Delta actions are encoded against the observation they were predicted from, so
             # the previous chunk sits in an older frame -- offset by whatever the robot did in
             # between. Normalization is affine, so the difference of the two normalized
             # anchors is exactly the offset in model space.
             aligned[:valid] += _transforms.pad_to_dim(self._rtc_prev_anchor - anchor, prev.shape[-1])
+        kwargs["prefix_valid_length"] = jnp.asarray(valid, dtype=jnp.int32)
         kwargs["prev_chunk"] = jnp.asarray(aligned)[np.newaxis, ...]
         kwargs["inference_delay"] = jnp.asarray(request["inference_delay"], dtype=jnp.int32)
         kwargs["execution_horizon"] = jnp.asarray(request["execution_horizon"], dtype=jnp.int32)
@@ -181,12 +241,17 @@ class Policy(BasePolicy):
     @override
     def reset(self) -> None:
         """Drop the RTC history so the next chunk is sampled unconstrained."""
-        self._rtc_prev_chunk = None
-        self._rtc_prev_anchor = None
-        self._rtc_chunk_id = 0
+        with self._infer_lock:
+            self._rtc_prev_chunk = None
+            self._rtc_prev_anchor = None
+            self._rtc_chunk_id = 0
 
     @override
-    def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+    def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:
+        with self._infer_lock:
+            return self._infer(obs, noise=noise)
+
+    def _infer(self, obs: dict, *, noise: np.ndarray | None) -> dict:
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         rtc_request = self._take_rtc_request(inputs)
@@ -217,11 +282,6 @@ class Policy(BasePolicy):
         outputs = {"state": inputs["state"], "actions": actions}
         model_time = time.monotonic() - start_time
 
-        if self._rtc_config is not None:
-            # Stash in model space, before the output transforms.
-            self._rtc_prev_chunk = np.asarray(actions[0, ...])
-            self._rtc_prev_anchor = rtc_anchor
-            self._rtc_chunk_id += 1
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         else:
@@ -232,9 +292,22 @@ class Policy(BasePolicy):
             "infer_ms": model_time * 1000,
         }
         if self._rtc_config is not None:
+            if rtc_request is not None:
+                valid = int(sample_kwargs.get("prefix_valid_length", 0))
+                gap = max(0, rtc_request["inference_delay"] - valid)
+                outputs["rtc/prefix_shortfall"] = gap
+                if gap:
+                    logger.warning("RTC delay exceeds valid overlap by %d steps", gap)
+            self._rtc_prev_chunk = np.asarray(actions[0, ...])
+            self._rtc_prev_anchor = rtc_anchor
+            self._rtc_chunk_id += 1
             outputs[RTC_CHUNK_ID] = self._rtc_chunk_id
             outputs[RTC_ACTION_HORIZON] = self._model.action_horizon
         return outputs
+
+    @property
+    def rtc_enabled(self) -> bool:
+        return self._rtc_config is not None
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -251,6 +324,11 @@ class PolicyRecorder(_base_policy.BasePolicy):
         self._record_dir = pathlib.Path(record_dir)
         self._record_dir.mkdir(parents=True, exist_ok=True)
         self._record_step = 0
+
+    @property
+    def rtc_enabled(self) -> bool:
+        policy_metadata = getattr(self._policy, "metadata", None) or {}
+        return getattr(self._policy, "rtc_enabled", policy_metadata.get("rtc_enabled", False))
 
     @override
     def infer(self, obs: dict) -> dict:  # type: ignore[misc]

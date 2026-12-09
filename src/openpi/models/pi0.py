@@ -261,6 +261,7 @@ class Pi0(_model.BaseModel):
         prev_chunk: at.Float[at.Array, "b ah ad"] | None = None,
         inference_delay: at.Int[at.Array, ""] | int = 0,
         execution_horizon: at.Int[at.Array, ""] | int | None = None,
+        prefix_valid_length: at.Int[at.Array, ""] | int | None = None,
         rtc_config: _rtc.RTCConfig | None = None,
     ) -> _model.Actions:
         """Sample an action chunk, optionally constrained to agree with the chunk the robot
@@ -273,6 +274,8 @@ class Pi0(_model.BaseModel):
             inference_delay: Leading steps that will already have been executed by the time
                 this chunk is installed; they get weight 1, the robot cannot take them back.
             execution_horizon: End of the soft transition region. Defaults to the full horizon.
+            prefix_valid_length: Number of real actions remaining in the aligned previous
+                chunk. Padding beyond this point must never constrain the new sample.
             rtc_config: Static RTC settings, see `openpi.models.rtc`.
         """
         observation = _model.preprocess_observation(None, observation, train=False)
@@ -292,6 +295,10 @@ class Pi0(_model.BaseModel):
                 delay, horizon, self.action_horizon, rtc_config.prefix_attention_schedule
             )[None, :, None]
             hard_prefix = (jnp.arange(self.action_horizon) < delay)[None, :, None]
+            if prefix_valid_length is not None:
+                valid_prefix = (jnp.arange(self.action_horizon) < prefix_valid_length)[None, :, None]
+                prefix_weights = jnp.where(valid_prefix, prefix_weights, 0.0)
+                hard_prefix = hard_prefix & valid_prefix
 
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)

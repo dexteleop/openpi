@@ -4,12 +4,14 @@ import abc
 from collections.abc import Sequence
 import dataclasses
 import difflib
+import hashlib
 import logging
+import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
 
-import etils.epath as epath
 import flax.nnx as nnx
+from openpi_client.ee_schema import EE_FIELDS
 from typing_extensions import override
 import tyro
 
@@ -21,9 +23,11 @@ import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.policies.teleavatar_v1_policy as teleavatar_v1_policy
+import openpi.policies.teleavatar_v2_ee_policy as teleavatar_v2_ee_policy
 import openpi.policies.teleavatar_v2_policy as teleavatar_v2_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
+from openpi.training import ee_assets
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
@@ -97,6 +101,7 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
+    ee_contract: dict[str, Any] | None = None
 
 
 class GroupFactory(Protocol):
@@ -177,34 +182,60 @@ class DataConfigFactory(abc.ABC):
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
         """Create a data config."""
 
-    def create_base_config(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+    def norm_stats_dir(self, assets_dirs, repo_id, asset_id, *, for_write=False):
+        root = self.assets.assets_dir or assets_dirs
+        key = asset_id or repo_id
+        if not isinstance(key, str):
+            return None
+        local = isinstance(repo_id, str) and pathlib.Path(repo_id).is_absolute()
+        if local and not self.assets.asset_id and not isinstance(self, LeRobotTeleavatarV2EEDataConfig):
+            if self.assets.assets_dir is None:
+                return pathlib.Path(repo_id)
+            # Mirror the local path under an explicit root to distinguish same-named datasets.
+            key = str(pathlib.Path(repo_id).resolve().relative_to("/"))
+        if "://" in str(root):
+            # Remote checkpoint assets are read-only. Keep the URL intact for the downloader.
+            return assets_dirs / key if for_write else os.path.join(root, key)
+        return pathlib.Path(root) / key
+
+    def create_base_config(
+        self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *, load_stats: bool = True
+    ) -> DataConfig:
         repo_id = self.repo_id if self.repo_id is not tyro.MISSING else None
-        is_multi_dataset = repo_id is not None and not isinstance(repo_id, str)
-        if is_multi_dataset:
-            # No single basename to derive an asset id from, so require one explicitly.
-            if not self.assets.asset_id:
-                raise ValueError(
-                    "assets.asset_id must be set explicitly when repo_id is a list of datasets "
-                    f"(got repo_id={list(repo_id)})."
-                )
-            asset_id = self.assets.asset_id
-            norm_stats = self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id)
-        else:
-            # An absolute-path repo_id (local dataset) must not be used as the
-            # asset_id: every `... / asset_id` join would resolve to the dataset
-            # directory (absolute paths win in path joins), so checkpoints's
-            # assets/ would silently stay empty and serving would only work with
-            # the dataset mounted at the same path. Use the dataset basename
-            # instead, so norm stats really get packaged into the checkpoint.
-            is_local_path = repo_id is not None and pathlib.PurePath(repo_id).is_absolute()
-            asset_id = self.assets.asset_id or (pathlib.PurePath(repo_id).name if is_local_path else repo_id)
-            norm_stats = self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id)
-            if norm_stats is None and is_local_path:
-                # Convention for local datasets: compute_norm_stats.py writes
-                # <dataset>/norm_stats.json (its output path joins the absolute
-                # repo_id). Load from there so the stats live with the data and
-                # get copied into the checkpoint's assets/<basename>/ on save.
-                norm_stats = self._load_norm_stats(epath.Path(repo_id).parent, pathlib.PurePath(repo_id).name)
+        local = isinstance(repo_id, str) and pathlib.PurePath(repo_id).is_absolute()
+        asset_id = self.assets.asset_id
+        if not asset_id and repo_id is not None:
+            if not isinstance(repo_id, str):
+                raise ValueError("assets.asset_id must be set explicitly when repo_id is a list of datasets")
+            asset_id = pathlib.PurePath(repo_id).name if local else repo_id
+        if asset_id and (pathlib.PurePath(asset_id).is_absolute() or ".." in pathlib.PurePath(asset_id).parts):
+            raise ValueError("asset_id must be a relative path inside assets_dir")
+
+        ee = isinstance(self, LeRobotTeleavatarV2EEDataConfig)
+        if ee and asset_id:
+            if local and not self.assets.asset_id:
+                # Distinguish local datasets with the same basename.
+                asset_id += "-" + hashlib.sha256(str(pathlib.Path(repo_id).resolve()).encode()).hexdigest()[:12]
+            asset_id = f"{EE_FIELDS['schema_version']}/{asset_id}"
+        norm_stats = None
+        if load_stats:
+            directory = self.norm_stats_dir(assets_dirs, repo_id, asset_id)
+            norm_stats = self._load_norm_stats(directory)
+            if norm_stats is None and not ee and isinstance(repo_id, str):
+                if local and not self.assets.asset_id:
+                    # Older local datasets used just their basename under the assets root.
+                    directory = os.path.join(self.assets.assets_dir or assets_dirs, asset_id)
+                    norm_stats = self._load_norm_stats(directory)
+                elif self.assets.asset_id and self.assets.assets_dir is None and repo_id != asset_id:
+                    directory = assets_dirs / repo_id
+                    norm_stats = self._load_norm_stats(directory)
+            if local and isinstance(self, LeRobotTeleavatarV2DataConfig) and norm_stats is not None:
+                widths = {"state": 14, "actions": 19 if self.include_chassis_actions else 16}
+                if any(k not in norm_stats or norm_stats[k].mean.shape != (n,) for k, n in widths.items()):
+                    logging.warning(
+                        "Ignoring incompatible joint statistics at %s; recompute for this config", directory
+                    )
+                    norm_stats = None
         return dataclasses.replace(
             self.base_config or DataConfig(),
             repo_id=repo_id,
@@ -213,11 +244,11 @@ class DataConfigFactory(abc.ABC):
             use_quantile_norm=model_config.model_type != ModelType.PI0,
         )
 
-    def _load_norm_stats(self, assets_dir: epath.Path, asset_id: str | None) -> dict[str, _transforms.NormStats] | None:
-        if asset_id is None:
+    def _load_norm_stats(self, directory: pathlib.Path | str | None) -> dict[str, _transforms.NormStats] | None:
+        if directory is None:
             return None
         try:
-            data_assets_dir = str(assets_dir / asset_id)
+            data_assets_dir = str(directory)
             norm_stats = _normalize.load(_download.maybe_download(data_assets_dir))
             logging.info(f"Loaded norm stats from {data_assets_dir}")
             return norm_stats
@@ -389,6 +420,7 @@ class LeRobotTeleavatarV1DataConfig(DataConfigFactory):
     This config handles the 48-dimensional state (joint positions, velocities, efforts)
     and 3 camera feeds (left_color, right_color, head_color).
     """
+
     use_delta_joint_actions: bool = False
     # Whether the head camera should be rotated 180° before the left-eye crop.
     # Property of the source dataset orientation; forwarded to TeleavatarInputs.
@@ -413,9 +445,7 @@ class LeRobotTeleavatarV1DataConfig(DataConfigFactory):
         base_cfg = self.base_config or DataConfig()
         if base_cfg.prompt_from_task:
             repack_structure["prompt"] = "prompt"
-        repack_transform = _transforms.Group(
-            inputs=[_transforms.RepackTransform(repack_structure)]
-        )
+        repack_transform = _transforms.Group(inputs=[_transforms.RepackTransform(repack_structure)])
 
         # Delta is handled inside TeleavatarInputs/Outputs (see there for why).
         data_transforms = _transforms.Group(
@@ -443,6 +473,7 @@ class LeRobotTeleavatarV1DataConfig(DataConfigFactory):
             model_transforms=model_transforms,
         )
 
+
 @dataclasses.dataclass(frozen=True)
 class LeRobotTeleavatarV2DataConfig(DataConfigFactory):
     """
@@ -455,6 +486,7 @@ class LeRobotTeleavatarV2DataConfig(DataConfigFactory):
     left → right eye, right → left eye). For the v1 (officially released)
     robot use LeRobotTeleavatarV1DataConfig instead.
     """
+
     use_delta_joint_actions: bool = False
     # Also predict the 3 chassis target velocities [vx, vy, wz] stored at
     # action indices 73-75 of a 76-dim dataset (otherwise the output is the
@@ -483,9 +515,7 @@ class LeRobotTeleavatarV2DataConfig(DataConfigFactory):
         base_cfg = self.base_config or DataConfig()
         if base_cfg.prompt_from_task:
             repack_structure["prompt"] = "prompt"
-        repack_transform = _transforms.Group(
-            inputs=[_transforms.RepackTransform(repack_structure)]
-        )
+        repack_transform = _transforms.Group(inputs=[_transforms.RepackTransform(repack_structure)])
 
         # Delta is handled inside TeleavatarInputs/Outputs (see there for why).
         data_transforms = _transforms.Group(
@@ -514,6 +544,95 @@ class LeRobotTeleavatarV2DataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
         )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotTeleavatarV2EEDataConfig(DataConfigFactory):
+    """Config for bimanual TeleAvatar V2 end-effector training.
+
+    The converter can keep its original 62D (or 72D) state/action records;
+    ``TeleavatarEEInputs`` exposes each arm's absolute pose as position (3) and
+    row-wise rotation-6D (6) in an 18D state (no gripper, as in the joint-space
+    config), and 20D actions whose arms add a gripper trigger (1) to a relative
+    SE(3) waypoint.
+    ``repo_id`` must point to the converted LeRobot dataset, not the raw MCAP
+    directory.
+    """
+
+    # Whether to rotate the raw head stereo image before taking its left eye.
+    rotate_head_camera: bool = False
+
+    control_frequency: float = 45.0
+
+    include_gripper_state: bool = False
+
+    def contract(self, model):
+        state_fields = (
+            {
+                "state_dim": 20,
+                "state_representation": "bimanual_absolute_xyz_rot6d_rows_trigger",
+            }
+            if self.include_gripper_state
+            else {}
+        )
+        return {
+            **EE_FIELDS,
+            **state_fields,
+            "discrete_state_input": model.discrete_state_input,
+            "model_type": model.model_type.value,
+            "paligemma_variant": model.paligemma_variant,
+            "action_expert_variant": model.action_expert_variant,
+            "prompt_from_task": (self.base_config or DataConfig()).prompt_from_task,
+            "max_token_len": model.max_token_len,
+            "model_action_dim": model.action_dim,
+            "quantile_norm": model.model_type != ModelType.PI0,
+            "rotate_head_camera": self.rotate_head_camera,
+            "control_frequency": self.control_frequency,
+            "action_horizon": model.action_horizon,
+            "rtc_training_max_delay": model.rtc_training_max_delay,
+        }
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig, *, load_stats=True) -> DataConfig:
+        repack_structure = {
+            "observation/images/left_color": "observation.images.left_color",
+            "observation/images/right_color": "observation.images.right_color",
+            "observation/images/head_camera": "observation.images.head_camera",
+            "observation/state": "observation.state",
+            "action": "action",
+        }
+        base_cfg = self.base_config or DataConfig()
+        if base_cfg.prompt_from_task:
+            repack_structure["prompt"] = "prompt"
+
+        repack_transform = _transforms.Group(inputs=[_transforms.RepackTransform(repack_structure)])
+        data_transforms = _transforms.Group(
+            inputs=[
+                teleavatar_v2_ee_policy.TeleavatarEEInputs(
+                    model_type=model_config.model_type,
+                    rotate_head_camera=self.rotate_head_camera,
+                    include_gripper_state=self.include_gripper_state,
+                )
+            ],
+            outputs=[teleavatar_v2_ee_policy.TeleavatarEEOutputs(include_gripper_state=self.include_gripper_state)],
+        )
+        model_transforms = ModelTransformFactory()(model_config)
+
+        base = self.create_base_config(assets_dirs, model_config, load_stats=load_stats)
+        if base.norm_stats is not None:
+            ee_assets.validate_stats(
+                base.norm_stats,
+                quantiles=base.use_quantile_norm,
+                state_dim=20 if self.include_gripper_state else 18,
+            )
+        return dataclasses.replace(
+            base,
+            ee_contract=self.contract(model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
+
 
 @dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
@@ -704,6 +823,10 @@ class TrainConfig:
         return nnx.All(nnx.Param, nnx.Not(self.freeze_filter))
 
     def __post_init__(self) -> None:
+        if isinstance(self.data, LeRobotTeleavatarV2EEDataConfig):
+            object.__setattr__(
+                self, "policy_metadata", {**(self.policy_metadata or {}), **self.data.contract(self.model)}
+            )
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
@@ -922,13 +1045,13 @@ _CONFIGS = [
             pi05=True,
             action_horizon=30,
             discrete_state_input=True,
-            action_dim=32  # Keep 32 to match the pretrained weights; teleavatar uses the first 16 dims
+            action_dim=32,  # Keep 32 to match the pretrained weights; teleavatar uses the first 16 dims
         ),
         data=LeRobotTeleavatarV1DataConfig(
             repo_id="path-to-dataset",  # Your local dataset name
             base_config=DataConfig(
                 prompt_from_task=True,  # Read the language instruction from the LeRobot task field
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             use_delta_joint_actions=False,
             # Official robot head camera is mounted upside-down; the recorded
@@ -952,13 +1075,13 @@ _CONFIGS = [
         # Full fine-tune of pi0 on Teleavatar V1 data.
         model=pi0_config.Pi0Config(
             action_dim=32,  # Keep 32 to match pi0_base pretrained weights
-            action_horizon=30
+            action_horizon=30,
         ),
         data=LeRobotTeleavatarV1DataConfig(
             repo_id="path-to-dataset",  # Your local dataset name
             base_config=DataConfig(
                 prompt_from_task=True,  # Read the language instruction from the LeRobot task field
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             use_delta_joint_actions=False,  # Absolute joint positions (not deltas)
             # Official robot head camera is mounted upside-down; the recorded
@@ -968,8 +1091,6 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         batch_size=64,
         num_train_steps=20000,
-
-        
     ),
     TrainConfig(
         name="pi0_teleavatar_v1_low_mem_finetune",
@@ -978,13 +1099,13 @@ _CONFIGS = [
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m_lora",
             action_dim=32,  # Keep 32 to match pi0_base pretrained weights
-            action_horizon=30
+            action_horizon=30,
         ),
         data=LeRobotTeleavatarV1DataConfig(
             repo_id="path-to-dataset",  # Your local dataset name
             base_config=DataConfig(
                 prompt_from_task=False,  # Use a fixed placeholder prompt (language channel disabled)
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             use_delta_joint_actions=False,  # Absolute joint positions (not deltas)
             # Official robot head camera is mounted upside-down; the recorded
@@ -1013,13 +1134,13 @@ _CONFIGS = [
             pi05=True,
             action_horizon=30,
             discrete_state_input=True,
-            action_dim=32  # Keep 32 to match the pretrained weights; teleavatar uses the first 16 dims
+            action_dim=32,  # Keep 32 to match the pretrained weights; teleavatar uses the first 16 dims
         ),
         data=LeRobotTeleavatarV2DataConfig(
             repo_id="path-to-dataset",  # Your local dataset name
             base_config=DataConfig(
                 prompt_from_task=True,  # Read the language instruction from the LeRobot task field
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             use_delta_joint_actions=False,
             # v2 robot: head camera is right-side-up, so no 180° rotation
@@ -1054,7 +1175,7 @@ _CONFIGS = [
             repo_id="path-to-dataset",  # Your local dataset name; override with --data.repo_id=/path/to/dataset
             base_config=DataConfig(
                 prompt_from_task=True,  # Read the language instruction from the LeRobot task field
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             use_delta_joint_actions=True,
             include_chassis_actions=True,
@@ -1094,7 +1215,7 @@ _CONFIGS = [
             repo_id="path-to-dataset",  # Your local dataset name
             base_config=DataConfig(
                 prompt_from_task=True,  # Read the language instruction from the LeRobot task field
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             use_delta_joint_actions=False,
             rotate_head_camera=False,
@@ -1116,13 +1237,13 @@ _CONFIGS = [
         # Full fine-tune of pi0 on Teleavatar V2 data.
         model=pi0_config.Pi0Config(
             action_dim=32,  # Keep 32 to match pi0_base pretrained weights
-            action_horizon=30
+            action_horizon=30,
         ),
         data=LeRobotTeleavatarV2DataConfig(
             repo_id="path-to-dataset",  # Your local dataset name
             base_config=DataConfig(
                 prompt_from_task=True,  # Read the language instruction from the LeRobot task field
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             use_delta_joint_actions=False,  # Absolute joint positions (not deltas)
             # v2 robot: head camera is right-side-up, so no 180° rotation
@@ -1133,8 +1254,6 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         batch_size=64,
         num_train_steps=20000,
-
-        
     ),
     TrainConfig(
         # pi0_teleavatar_v2 plus RTC action conditioning, for `--rtc.mode=TRAINED` serving.
@@ -1152,7 +1271,7 @@ _CONFIGS = [
             repo_id="path-to-dataset",  # Your local dataset name
             base_config=DataConfig(
                 prompt_from_task=True,  # Read the language instruction from the LeRobot task field
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             # Delta actions work too: the previous chunk is anchored to the state it was
             # predicted from, and the server re-anchors it into the current frame before
@@ -1175,13 +1294,13 @@ _CONFIGS = [
             paligemma_variant="gemma_2b_lora",
             action_expert_variant="gemma_300m_lora",
             action_dim=32,  # Keep 32 to match pi0_base pretrained weights
-            action_horizon=30
+            action_horizon=30,
         ),
         data=LeRobotTeleavatarV2DataConfig(
             repo_id="path-to-dataset",  # Your local dataset name
             base_config=DataConfig(
                 prompt_from_task=False,  # Use a fixed placeholder prompt (language channel disabled)
-                action_sequence_keys=("action",)  # Use 'action' not 'actions'
+                action_sequence_keys=("action",),  # Use 'action' not 'actions'
             ),
             use_delta_joint_actions=False,  # Absolute joint positions (not deltas)
             # v2 robot: head camera is right-side-up, so no 180° rotation
@@ -1201,6 +1320,122 @@ _CONFIGS = [
         ).get_freeze_filter(),
         # Turn off EMA for LoRA finetuning.
         ema_decay=None,
+    ),
+    #
+    # Fine-tuning bimanual TeleAvatar v2 end-effector configs.
+    # The model still uses action_dim=32 for checkpoint compatibility; the
+    # data transform fills the first 20 dimensions with both arms' [xyz, rot6d, gripper]
+    # and the remaining dimensions are padded with zeros. The state is both arms' [xyz, rot6d]
+    # (18D, no gripper) and anchors the relative actions. The pi0.5 configs feed no state to the
+    # model (discrete_state_input=False); pi0 always feeds it through state_proj. A config that
+    # feeds the state needs norm stats computed for the 18D state.
+    #
+    TrainConfig(
+        name="pi05_teleavatar_v2_ee",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            action_dim=32,
+        ),
+        data=LeRobotTeleavatarV2EEDataConfig(
+            repo_id="path-to-dataset",
+            base_config=DataConfig(
+                prompt_from_task=True,
+                action_sequence_keys=("action",),
+            ),
+            rotate_head_camera=False,
+        ),
+        batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=5_000,
+            peak_lr=5e-5,
+            decay_steps=500_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=20_000,
+    ),
+    TrainConfig(
+        # EE RTC conditioning for `--rtc.mode=TRAINED`. At 45 Hz, 8 steps provides
+        # jitter headroom while leaving most of the 30-step action horizon supervised.
+        # Reduce it if deployment latency is characterized more tightly; do not set
+        # it to the full action horizon.
+        name="pi05_teleavatar_v2_ee_rtc",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=30,
+            discrete_state_input=False,
+            action_dim=32,
+            rtc_training_max_delay=8,
+        ),
+        data=LeRobotTeleavatarV2EEDataConfig(
+            repo_id="path-to-dataset",
+            base_config=DataConfig(
+                prompt_from_task=True,
+                action_sequence_keys=("action",),
+            ),
+            rotate_head_camera=False,
+        ),
+        batch_size=64,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=5_000,
+            peak_lr=5e-5,
+            decay_steps=500_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=20_000,
+    ),
+    TrainConfig(
+        name="pi0_teleavatar_v2_ee_low_mem_finetune",
+        model=pi0_config.Pi0Config(
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+            action_dim=32,
+            action_horizon=30,
+        ),
+        data=LeRobotTeleavatarV2EEDataConfig(
+            repo_id="path-to-dataset",
+            base_config=DataConfig(
+                prompt_from_task=False,
+                action_sequence_keys=("action",),
+            ),
+            rotate_head_camera=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        batch_size=16,
+        num_train_steps=20_000,
+        freeze_filter=pi0_config.Pi0Config(
+            action_dim=32,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi0_teleavatar_v2_ee",
+        # Full fine-tune of pi0 on the EE representation. Unlike the pi05 configs above, pi0
+        # feeds the 18D state (both arms' poses) through state_proj.
+        model=pi0_config.Pi0Config(
+            action_dim=32,  # Keep 32 to match pi0_base pretrained weights
+            action_horizon=30,
+        ),
+        data=LeRobotTeleavatarV2EEDataConfig(
+            repo_id="path-to-dataset",
+            base_config=DataConfig(
+                prompt_from_task=True,
+                action_sequence_keys=("action",),
+            ),
+            rotate_head_camera=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        batch_size=64,
+        num_train_steps=20_000,
     ),
     TrainConfig(
         name="pi05_aloha_pen_uncap",

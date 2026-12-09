@@ -43,6 +43,7 @@ import wandb
 import openpi.models.pi0_config
 import openpi.models_pytorch.pi0_pytorch
 import openpi.shared.normalize as _normalize
+from openpi.training import ee_assets
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
 
@@ -181,6 +182,10 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
+            if data_config.ee_contract:
+                ee_assets.write_manifest(
+                    tmp_ckpt_dir / "assets", data_config.ee_contract, norm_stats, data_config.asset_id, "pytorch"
+                )
 
         # Atomically move temp directory to final location
         if final_ckpt_dir.exists():
@@ -307,6 +312,7 @@ def log_memory_usage(device, step, phase="unknown"):
 
 
 def train_loop(config: _config.TrainConfig):
+    openpi.models_pytorch.pi0_pytorch.validate_pytorch_config(config.model)
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)
@@ -466,6 +472,10 @@ def train_loop(config: _config.TrainConfig):
     # Load checkpoint if resuming
     global_step = 0
     if resuming:
+        if data_config.ee_contract:
+            ee_assets.verify_manifest(
+                config.checkpoint_dir / str(latest_step) / "assets", data_config.ee_contract, data_config.norm_stats
+            )
         global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
         logging.info(f"Resumed training from step {global_step}")
 

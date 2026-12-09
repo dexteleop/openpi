@@ -121,7 +121,7 @@ def test_nothing_is_executed_until_the_warm_start_finishes():
     )
     assert policy.calls == 0
     broker.infer({"observation": 0})  # the very first control step blocks through calibration
-    assert policy.calls == 5, "warm start must consume warmup_steps + calibration_steps inferences"
+    assert policy.calls == 6, "warm start must be followed by one fresh, unconstrained query"
 
 
 def test_reset_reuses_the_calibration():
@@ -134,12 +134,12 @@ def test_reset_reuses_the_calibration():
         policy, rtc.RTCBrokerConfig(control_frequency=20.0, warmup_steps=2, calibration_steps=3)
     )
     broker.infer({"observation": 0})
-    assert policy.calls == 5
+    assert policy.calls == 6
     delay, horizon = broker.inference_delay, broker.execution_horizon
 
     broker.reset()
     broker.infer({"observation": 1})
-    assert policy.calls == 6, "a new episode should cost one query, not another warm start"
+    assert policy.calls == 7, "a new episode should cost one query, not another warm start"
     assert (broker.inference_delay, broker.execution_horizon) == (delay, horizon)
     # The chunk is fresh, and nothing of the previous episode is carried over.
     assert policy.requests[-1][rtc.RTC_PREV_CHUNK_ID] == 0
@@ -161,3 +161,212 @@ def test_requires_an_rtc_enabled_server():
 def test_config_requires_a_delay_source():
     with pytest.raises(ValueError, match="calibration_steps"):
         rtc.RTCBrokerConfig(control_frequency=20.0, calibration_steps=0)
+
+
+def test_bootstrap_takes_fresh_observation_and_fixed_delay_survives_refills():
+    policy = _FakePolicy(0)
+    seen = []
+
+    def supplier():
+        seen.append(len(seen))
+        return {"sequence": seen[-1]}
+
+    broker = rtc.RTCActionBroker(
+        policy,
+        rtc.RTCBrokerConfig(
+            control_frequency=20, warmup_steps=2, calibration_steps=2, inference_delay=8, execution_horizon=9
+        ),
+    )
+    try:
+        first = broker.infer(supplier)
+        assert len(seen) == 5
+        assert first["req_prev_id"] == 0
+        assert broker.inference_delay == 8
+        broker.infer(supplier)
+        broker._pending.result(timeout=1)
+        broker.infer(supplier)
+        assert broker.inference_delay == 8
+    finally:
+        broker.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        broker.infer(supplier)
+
+
+def test_stale_observation_at_install_and_on_pop(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(rtc.time, "monotonic", lambda: clock[0])
+    config = rtc.RTCBrokerConfig(control_frequency=10, inference_delay=0, calibration_steps=0, max_observation_age_s=1)
+    broker = rtc.RTCActionBroker(_FakePolicy(0), config)
+    with pytest.raises(RuntimeError, match="stale"):
+        broker.infer({"_ee_observed_at": 90})
+    broker.infer({"_ee_observed_at": 100})
+    clock[0] += 1.1
+    with pytest.raises(RuntimeError, match="stale"):
+        broker.infer({})
+    broker.close()
+
+
+def test_training_delay_limit_and_prefix_shortfall_stop_playback():
+    with pytest.raises(RuntimeError, match="rtc_training_max_delay=8"):
+        rtc.RTCActionBroker(
+            _FakePolicy(0), rtc.RTCBrokerConfig(control_frequency=10, inference_delay=9, rtc_training_max_delay=8)
+        )
+    config = rtc.RTCBrokerConfig(control_frequency=10, inference_delay=0, calibration_steps=0, rtc_training_max_delay=8)
+    broker = rtc.RTCActionBroker(_FakePolicy(0), config)
+    broker.infer({})
+    with pytest.raises(RuntimeError, match="training_max_delay"):
+        broker._install({"_rtc_captured": time.monotonic(), "_rtc_latency": 1.5}, 0)
+    with pytest.raises(RuntimeError, match="prefix shortfall"):
+        broker._install({"rtc/prefix_shortfall": 5}, 0)
+    broker.close()
+
+
+def test_ee_blend_half_turn_preflight_sees_executed_rotation():
+    from openpi_client import ee_geometry
+
+    config = rtc.RTCBrokerConfig(control_frequency=10, inference_delay=0, calibration_steps=0, blend_steps=1)
+    inspected = []
+    broker = rtc.RTCActionBroker(
+        _FakePolicy(0),
+        config,
+        action_blender=ee_geometry.blend_ee_actions,
+        chunk_validator=lambda chunk: inspected.append(chunk.copy()),
+    )
+
+    def chunk(sign, chunk_id):
+        arm = [0, 0, 0, sign, 0, 0, 0, sign, 0, 0.5]
+        return {
+            "actions": np.tile(arm * 2, (2, 1)),
+            rtc.RTC_CHUNK_ID: chunk_id,
+            "_rtc_captured": time.monotonic(),
+            "_rtc_latency": 0.01,
+        }
+
+    broker._install(chunk(1, 1), 0)
+    broker._install(chunk(-1, 2), 0)
+    action = broker._pop()["actions"]
+    np.testing.assert_array_equal(action, inspected[-1][0])
+    for rot in (action[3:9], action[13:19]):
+        matrix = ee_geometry._rot6d_to_matrix(rot)
+        assert np.linalg.det(matrix) == pytest.approx(1)
+        assert np.trace(matrix) == pytest.approx(1)
+    broker.close()
+
+
+def test_websocket_receive_deadline_does_not_reuse_expired_response(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from openpi_client import msgpack_numpy
+    from openpi_client import websocket_client_policy as ws
+
+    conn = MagicMock()
+    conn.recv.side_effect = [msgpack_numpy.packb({}), TimeoutError]
+    monkeypatch.setattr(ws.websockets.sync.client, "connect", lambda *args, **kwargs: conn)
+    client = ws.WebsocketClientPolicy("test", 1, request_timeout=0.1)
+    with pytest.raises(TimeoutError):
+        client.infer({})
+    assert 0 < conn.recv.call_args.kwargs["timeout"] <= 0.1
+    with pytest.raises(RuntimeError, match="expired"):
+        client.infer({})
+    client.close()
+    conn.close.assert_called_once()
+
+
+def test_websocket_send_timeout_interrupts_backpressure(monkeypatch):
+    import threading
+    from unittest.mock import MagicMock
+
+    from openpi_client import msgpack_numpy
+    from openpi_client import websocket_client_policy as ws
+
+    conn = MagicMock()
+    release = threading.Event()
+
+    def blocked_send(_):
+        assert release.wait(2)
+        raise OSError("transport shut down")
+
+    conn.send.side_effect = blocked_send
+    conn.socket.shutdown.side_effect = lambda _: release.set()
+    conn.recv.return_value = msgpack_numpy.packb({})
+    monkeypatch.setattr(ws.websockets.sync.client, "connect", lambda *a, **kw: conn)
+    client = ws.WebsocketClientPolicy("test", request_timeout=0.02)
+    with pytest.raises(TimeoutError):
+        client.infer({})
+    conn.socket.shutdown.assert_called_once()
+    assert conn.recv.call_count == 1
+    client.close()
+
+
+def test_close_is_bounded_when_bootstrap_observation_is_blocked():
+    import concurrent.futures
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    policy = _FakePolicy(0)
+    broker = rtc.RTCActionBroker(policy, rtc.RTCBrokerConfig(control_frequency=45, max_wait_s=0.03))
+
+    def supplier():
+        entered.set()
+        assert release.wait(2)
+        return {}
+
+    with concurrent.futures.ThreadPoolExecutor(1) as executor:
+        future = executor.submit(broker.infer, supplier)
+        try:
+            assert entered.wait(1)
+            with pytest.raises(RuntimeError, match="still running"):
+                broker.close()
+            assert not future.done()
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            future.result(timeout=1)
+    assert policy.calls == 0
+
+
+def test_websocket_public_default_waits_for_metadata_and_inference(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from openpi_client import msgpack_numpy
+    from openpi_client import websocket_client_policy as ws
+
+    conn = MagicMock()
+    conn.recv.return_value = msgpack_numpy.packb({})
+    monkeypatch.setattr(ws.websockets.sync.client, "connect", lambda *a, **kw: conn)
+    client = ws.WebsocketClientPolicy()
+    assert client._connect_timeout is None
+    client.infer({})
+    assert [call.kwargs["timeout"] for call in conn.recv.call_args_list] == [None, None]
+    client.close()
+
+
+def test_refill_only_uses_unmodified_tail_of_locally_blended_chunk():
+    policy = _FakePolicy(0)
+    cfg = rtc.RTCBrokerConfig(
+        control_frequency=20, calibration_steps=0, inference_delay=2, execution_horizon=3, blend_steps=20
+    )
+    broker = rtc.RTCActionBroker(policy, cfg)
+
+    def result(value, chunk_id):
+        return {
+            "actions": np.full((7, 2), value),
+            rtc.RTC_CHUNK_ID: chunk_id,
+            "_rtc_latency": 0.01,
+            "_rtc_captured": time.monotonic(),
+        }
+
+    try:
+        broker._install(result(0.0, 1), 0)
+        broker._install(result(1.0, 2), 1)
+        broker._step = 10  # Next request would already be due in the absence of local edits.
+        for _ in range(4):
+            broker._maybe_launch({})
+            assert broker._pending is None
+            assert np.all(broker._pop()["actions"] < 1.0)
+        broker._maybe_launch({})
+        broker._pending.result(timeout=1)
+        assert policy.requests[-1][rtc.RTC_PREFIX_START] == 5
+        np.testing.assert_array_equal(broker._chunk["actions"][5:], 1.0)
+    finally:
+        broker.close()

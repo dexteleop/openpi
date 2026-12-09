@@ -26,9 +26,12 @@ class WebsocketPolicyServer:
         metadata: dict | None = None,
     ) -> None:
         self._policy = policy
+        policy_metadata = getattr(policy, "metadata", None) or {}
+        self._rtc_enabled = getattr(policy, "rtc_enabled", policy_metadata.get("rtc_enabled", False))
+        self._rtc_connected = False
         self._host = host
         self._port = port
-        self._metadata = metadata or {}
+        self._metadata = metadata if metadata is not None else policy_metadata
         logging.getLogger("websockets.server").setLevel(logging.INFO)
 
     def serve_forever(self) -> None:
@@ -46,6 +49,22 @@ class WebsocketPolicyServer:
             await server.serve_forever()
 
     async def _handler(self, websocket: _server.ServerConnection):
+        if self._rtc_enabled:
+            if self._rtc_connected:
+                await websocket.close(code=1008, reason="An RTC session is already connected")
+                return
+            self._rtc_connected = True
+            try:
+                await self._serve_session(websocket)
+            finally:
+                try:
+                    self._policy.reset()
+                finally:
+                    self._rtc_connected = False
+        else:
+            await self._serve_session(websocket)
+
+    async def _serve_session(self, websocket):
         logger.info(f"Connection from {websocket.remote_address} opened")
         packer = msgpack_numpy.Packer()
 

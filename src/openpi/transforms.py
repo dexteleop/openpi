@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import re
-from typing import Protocol, TypeAlias, TypeVar, runtime_checkable
+from typing import Any, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import flax.traverse_util as traverse_util
 import jax
@@ -169,8 +169,8 @@ class Unnormalize(DataTransformFn):
 
     def _unnormalize(self, x, stats: NormStats):
         mean = pad_to_dim(stats.mean, x.shape[-1], axis=-1, value=0.0)
-        std = pad_to_dim(stats.std, x.shape[-1], axis=-1, value=1.0)
-        return x * (std + 1e-6) + mean
+        scale = pad_to_dim(stats.std + 1e-6, x.shape[-1], axis=-1, value=1.0)
+        return x * scale + mean
 
     def _unnormalize_quantile(self, x, stats: NormStats):
         assert stats.q01 is not None
@@ -214,6 +214,23 @@ class DeltaActionAnchor(Protocol):
         """Per-action-dimension value this transform subtracts from the actions, in its own
         input units (i.e. before normalization). Zero for dimensions that stay absolute,
         None when the transform is a no-op."""
+
+
+@runtime_checkable
+class RTCActionReanchor(Protocol):
+    """Transform-specific re-anchoring for non-additive action coordinates.
+
+    The ordinary ``DeltaActionAnchor`` path is sufficient when actions are obtained by
+    subtracting a vector from the observation. Pose actions on a Lie group need to move the
+    previous action chunk with the group operation instead, so they can provide this protocol.
+    Anchors and actions are in the transform's unnormalized input units.
+    """
+
+    def rtc_action_anchor(self, data: DataDict) -> Any | None:
+        """Return the frame used to encode this observation's actions, or ``None``."""
+
+    def rtc_reanchor(self, actions: np.ndarray, previous_anchor: Any, current_anchor: Any) -> np.ndarray:
+        """Move an action chunk from ``previous_anchor`` into ``current_anchor``'s frame."""
 
 
 @dataclasses.dataclass(frozen=True)

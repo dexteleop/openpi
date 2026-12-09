@@ -11,6 +11,7 @@ import openpi.policies.policy as _policy
 import openpi.shared.download as download
 from openpi.training import checkpoints as _checkpoints
 from openpi.training import config as _config
+from openpi.training import ee_assets
 import openpi.transforms as transforms
 
 
@@ -53,20 +54,66 @@ def create_trained_policy(
     weight_path = os.path.join(checkpoint_dir, "model.safetensors")
     is_pytorch = os.path.exists(weight_path)
 
+    ee = isinstance(train_config.data, _config.LeRobotTeleavatarV2EEDataConfig)
+    assets_dir = checkpoint_dir / "assets"
+    saved = None
+    if ee:
+        contract = train_config.data.contract(train_config.model)
+        if (assets_dir / "ee_schema.json").is_file():
+            saved = ee_assets.read_manifest(assets_dir, contract)
+        else:
+            logging.warning(
+                "Legacy EE checkpoint at %s has no assets/ee_schema.json; verifying 18D/20D norm_stats only.",
+                checkpoint_dir,
+            )
+    data_config = train_config.data.create(
+        train_config.assets_dirs, train_config.model, **({"load_stats": False} if ee else {})
+    )
+    if norm_stats is None:
+        # We are loading the norm stats from the checkpoint instead of the config assets dir to make sure
+        # that the policy is using the same normalization stats as the original training process.
+        asset_id = saved["asset_id"] if saved is not None else data_config.asset_id
+        if asset_id is None:
+            raise ValueError("Asset id is required to load norm stats.")
+        try:
+            norm_stats = _checkpoints.load_norm_stats(assets_dir, asset_id)
+        except FileNotFoundError:
+            if not ee or saved is not None:
+                raise
+            # Legacy EE checkpoints packaged stats under an unversioned asset subdir.
+            candidates = sorted(p.parent for p in assets_dir.rglob("norm_stats.json"))
+            if len(candidates) != 1:
+                raise
+            norm_stats = _checkpoints.load_norm_stats(assets_dir, str(candidates[0].relative_to(assets_dir)))
+
+    metadata = train_config.policy_metadata
+    if ee:
+        if saved is not None:
+            ee_assets.verify_stats(saved, norm_stats)
+            metadata = {
+                **(metadata or {}),
+                **saved,
+                "backend": "pytorch" if is_pytorch else "jax",
+            }
+        else:
+            ee_assets.validate_stats(
+                norm_stats, quantiles=data_config.use_quantile_norm, state_dim=contract["state_dim"]
+            )
+            metadata = {
+                **(metadata or {}),
+                **contract,
+                "backend": "pytorch" if is_pytorch else "jax",
+                "legacy_checkpoint": True,
+            }
+    elif (checkpoint_dir / "assets" / "ee_schema.json").exists():
+        raise ValueError("EE checkpoint requires a matching EE train config")
+
     logging.info("Loading model...")
     if is_pytorch:
         model = train_config.model.load_pytorch(train_config, weight_path)
         model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
     else:
         model = train_config.model.load(_model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16))
-    data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
-    if norm_stats is None:
-        # We are loading the norm stats from the checkpoint instead of the config assets dir to make sure
-        # that the policy is using the same normalization stats as the original training process.
-        if data_config.asset_id is None:
-            raise ValueError("Asset id is required to load norm stats.")
-        norm_stats = _checkpoints.load_norm_stats(checkpoint_dir / "assets", data_config.asset_id)
-
     # Determine the device to use for PyTorch models
     if is_pytorch and pytorch_device is None:
         try:
@@ -92,7 +139,7 @@ def create_trained_policy(
             *repack_transforms.outputs,
         ],
         sample_kwargs=sample_kwargs,
-        metadata=train_config.policy_metadata,
+        metadata=metadata,
         is_pytorch=is_pytorch,
         pytorch_device=pytorch_device if is_pytorch else None,
         rtc_config=rtc_config,

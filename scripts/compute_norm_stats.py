@@ -12,6 +12,7 @@ import tyro
 
 import openpi.models.model as _model
 import openpi.shared.normalize as normalize
+from openpi.training import ee_assets
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
 import openpi.transforms as transforms
@@ -68,6 +69,8 @@ def _create_single_torch_dataset_skip_video(
     from lerobot.common.datasets import lerobot_dataset
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    if data_config.ee_contract and dataset_meta.fps != data_config.ee_contract["control_frequency"]:
+        raise ValueError(f"Dataset fps={dataset_meta.fps} differs from EE control_frequency")
     dataset = lerobot_dataset.LeRobotDataset(
         repo_id,
         delta_timestamps={
@@ -111,7 +114,7 @@ def create_torch_dataloader(
 ) -> tuple[_data_loader.Dataset, int]:
     if data_config.repo_id is None:
         raise ValueError("Data config must have a repo_id")
-    if skip_video:
+    if skip_video and data_config.repo_id != "fake":
         dataset = _create_torch_dataset_skip_video(data_config, action_horizon, model_config)
     else:
         dataset = _data_loader.create_torch_dataset(data_config, action_horizon, model_config)
@@ -171,7 +174,8 @@ def create_rlds_dataloader(
 
 def main(config_name: str, max_frames: int | None = None, skip_video: bool = True):
     config = _config.get_config(config_name)
-    data_config = config.data.create(config.assets_dirs, config.model)
+    kwargs = {"load_stats": False} if isinstance(config.data, _config.LeRobotTeleavatarV2EEDataConfig) else {}
+    data_config = config.data.create(config.assets_dirs, config.model, **kwargs)
 
     if data_config.rlds_data_dir is not None:
         data_loader, num_batches = create_rlds_dataloader(
@@ -186,18 +190,29 @@ def main(config_name: str, max_frames: int | None = None, skip_video: bool = Tru
     keys = ["state", "actions"]
     stats = {key: normalize.RunningStats() for key in keys}
 
+    trigger_samples = 0
+    outside_range = np.zeros(2, dtype=np.int64)
+    at_limit = np.zeros(2, dtype=np.int64)
     for batch in tqdm.tqdm(data_loader, total=num_batches, desc="Computing stats"):
+        if data_config.ee_contract:
+            triggers = np.asarray(batch["actions"])[..., [9, 19]].reshape(-1, 2)
+            trigger_samples += len(triggers)
+            outside_range += ((triggers < 0) | (triggers > 1)).sum(axis=0)
+            at_limit += ((triggers <= 0) | (triggers >= 1)).sum(axis=0)
         for key in keys:
             stats[key].update(np.asarray(batch[key]))
 
     norm_stats = {key: stats.get_statistics() for key, stats in stats.items()}
 
-    # Single repo id: keep writing to assets_dirs/repo_id (preserves the local-dataset convention, see
-    # DataConfigFactory.create_base_config). List of repo ids: fall back to the required asset_id.
-    repo_id = data_config.repo_id
-    output_path = (
-        config.assets_dirs / repo_id if isinstance(repo_id, str) else config.assets_dirs / data_config.asset_id
+    if data_config.ee_contract:
+        print(f"EE gripper labels, left/right ({trigger_samples} per arm): "
+              f"outside [0, 1] {outside_range / trigger_samples}, at or beyond limits {at_limit / trigger_samples}")
+        ee_assets.validate_stats(norm_stats, quantiles=data_config.use_quantile_norm)
+    output_path = config.data.norm_stats_dir(
+        config.assets_dirs, data_config.repo_id, data_config.asset_id, for_write=True
     )
+    if output_path is None:
+        raise ValueError("Normalization statistics require a dataset or an asset ID")
     print(f"Writing stats to: {output_path}")
     normalize.save(output_path, norm_stats)
 

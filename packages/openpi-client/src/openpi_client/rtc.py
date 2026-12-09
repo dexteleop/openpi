@@ -13,7 +13,7 @@ import logging
 import math
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Union
 
 import numpy as np
 import tree
@@ -30,6 +30,7 @@ RTC_INFERENCE_DELAY = "rtc/inference_delay"
 RTC_EXECUTION_HORIZON = "rtc/execution_horizon"
 RTC_CHUNK_ID = "rtc/chunk_id"
 RTC_ACTION_HORIZON = "rtc/action_horizon"
+Observation = Union[Dict, Callable[[], Dict]]
 
 
 @dataclasses.dataclass
@@ -61,11 +62,26 @@ class RTCBrokerConfig:
     # How long `infer()` may block if the queue drains before a result arrives.
     max_wait_s: float = 5.0
 
+    # After a chunk switch, cross-fade the old and new chunks' actions for the same control
+    # steps over this many steps (cosine weights). Absolute action spaces only; 0 disables.
+    blend_steps: int = 0
+
+    max_observation_age_s: Optional[float] = None
+    rtc_training_max_delay: int = 0
+
     def __post_init__(self) -> None:
-        if self.control_frequency <= 0:
+        if self.max_observation_age_s is not None and not (0 < self.max_observation_age_s < math.inf):
+            raise ValueError("max_observation_age_s must be finite and positive")
+        if self.inference_delay is not None and self.inference_delay < 0:
+            raise ValueError("inference_delay cannot be negative")
+        if not 0 < self.max_wait_s < math.inf or self.warmup_steps < 0 or self.calibration_steps < 0:
+            raise ValueError("Invalid RTC timeouts or warmup/calibration steps")
+        if not 0 < self.control_frequency < math.inf:
             raise ValueError("control_frequency must be positive")
         if self.calibration_steps == 0 and self.inference_delay is None:
             raise ValueError("Set either calibration_steps > 0 or an explicit inference_delay.")
+        if self.blend_steps < 0:
+            raise ValueError("blend_steps cannot be negative")
 
 
 class RTCActionBroker(_base_policy.BasePolicy):
@@ -75,9 +91,20 @@ class RTCActionBroker(_base_policy.BasePolicy):
     the only other participant.
     """
 
-    def __init__(self, policy: _base_policy.BasePolicy, config: RTCBrokerConfig):
+    def __init__(
+        self,
+        policy: _base_policy.BasePolicy,
+        config: RTCBrokerConfig,
+        *,
+        action_blender: Optional[Callable] = None,
+        chunk_validator: Optional[Callable] = None,
+    ):
         self._policy = policy
         self._config = config
+        self._action_blender = action_blender
+        self._chunk_validator = chunk_validator
+        self._closed = False
+        self._check_delay(config.inference_delay or 0)
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rtc-infer")
         self._lock = threading.Lock()
         self._reset_state()
@@ -85,12 +112,14 @@ class RTCActionBroker(_base_policy.BasePolicy):
     def _reset_state(self, *, keep_calibration: bool = False) -> None:
         self._chunk: Optional[Dict[str, Any]] = None
         self._cursor = 0
+        self._blended_until = 0
         self._step = 0
         self._chunk_id = 0
         self._pending: Optional[concurrent.futures.Future] = None
         self._pending_step = 0
         self._last_request_step = 0
         self._calibrated = False
+        self._reset_required = False
         if not keep_calibration:
             self._action_horizon = 0
             self._inference_delay = self._config.inference_delay or 0
@@ -106,44 +135,94 @@ class RTCActionBroker(_base_policy.BasePolicy):
     def execution_horizon(self) -> int:
         return self._execution_horizon
 
-    def _query(self, obs: Dict, *, prev_chunk_id: int, prefix_start: int, delay: int, horizon: int) -> Dict:
+    def _query(self, obs: Observation, *, prev_chunk_id: int, prefix_start: int, delay: int, horizon: int) -> Dict:
         """One blocking round trip. Runs on the worker thread, so delay/horizon are
         snapshotted by the caller rather than read here."""
-        request = dict(obs)
+        # A supplier acquires images only for real requests, on the inference worker.
+        if self._closed:
+            raise RuntimeError("RTC broker is closed")
+        started = time.monotonic()
+        request = dict(obs() if callable(obs) else obs)
+        captured = request.pop("_ee_observed_at", started)
         request[RTC_PREV_CHUNK_ID] = int(prev_chunk_id)
         request[RTC_PREFIX_START] = int(prefix_start)
         request[RTC_INFERENCE_DELAY] = int(delay)
         request[RTC_EXECUTION_HORIZON] = int(horizon)
+        if self._closed:
+            raise RuntimeError("RTC broker closed during observation")
         result = self._policy.infer(request)
         if RTC_CHUNK_ID not in result:
             raise RuntimeError(
                 "Policy server did not return an RTC chunk id. Start it with `--rtc.enabled` "
                 "(scripts/serve_policy.py), or use ActionChunkBroker instead of RTCActionBroker."
             )
-        return result
+        return {**result, "_rtc_captured": captured, "_rtc_latency": time.monotonic() - started}
+
+    def _check_delay(self, steps):
+        maximum = self._config.rtc_training_max_delay
+        if maximum and steps > maximum:
+            logger.error("RTC delay %d exceeds training maximum %d", steps, maximum)
+            raise RuntimeError(f"RTC delay {steps} exceeds rtc_training_max_delay={maximum}")
+
+    def _check_age(self, captured):
+        age = time.monotonic() - captured
+        maximum = self._config.max_observation_age_s
+        if maximum is not None and not 0 <= age <= maximum:
+            raise RuntimeError(f"RTC observation stale at execution ({age:.3f}s, maximum {maximum}s)")
 
     def _install(self, result: Dict, cursor: int) -> None:
+        if self._closed:
+            raise RuntimeError("RTC broker closed during inference")
+        if result.get("rtc/prefix_shortfall", 0):
+            raise RuntimeError(f"RTC valid prefix shortfall: {result['rtc/prefix_shortfall']} steps; replan required")
+        captured = result.pop("_rtc_captured")
+        self._check_age(captured)
+        self._check_delay(math.ceil(result.pop("_rtc_latency") * self._config.control_frequency))
+        timestamps = np.full(len(result["actions"]), captured)
+        if cursor >= len(result["actions"]):
+            raise RuntimeError("RTC inference returned an exhausted chunk")
+        blend_count = 0
+        if self._chunk is not None and self._config.blend_steps:
+            actions = np.array(result["actions"], copy=True)
+            old_actions = self._chunk["actions"][self._cursor :]
+            # The server only knows the original chunk. Consume locally blended
+            # waypoints before using its tail as a new RTC prefix. Reserve refill time.
+            runway = max(self._inference_delay, cursor, 1)
+            blend_count = min(self._config.blend_steps, len(old_actions), max(0, len(actions) - cursor - runway))
+            if blend_count > 0:
+                weights = 0.5 - 0.5 * np.cos(np.pi * np.arange(1, blend_count + 1, dtype=np.float64) / (blend_count + 1))
+                timestamps[cursor : cursor + blend_count] = np.minimum(
+                    captured, self._timestamps[self._cursor : self._cursor + blend_count]
+                )
+                old_slice = old_actions[:blend_count]
+                new_slice = actions[cursor : cursor + blend_count]
+                if self._action_blender is None:
+                    w = weights.reshape((blend_count,) + (1,) * (old_slice.ndim - 1))
+                    actions[cursor : cursor + blend_count] = (1.0 - w) * old_slice + w * new_slice
+                elif getattr(self._action_blender, "supports_batch", False):
+                    actions[cursor : cursor + blend_count] = self._action_blender(old_slice, new_slice, weights)
+                else:
+                    for i in range(blend_count):
+                        actions[cursor + i] = self._action_blender(old_slice[i], new_slice[i], float(weights[i]))
+            result["actions"] = actions
+        if self._chunk_validator is not None:
+            self._chunk_validator(result["actions"][cursor:])
+        self._blended_until = cursor + blend_count
+        self._timestamps = timestamps
         self._chunk = result
         self._cursor = cursor
         self._chunk_id = int(result[RTC_CHUNK_ID])
         self._action_horizon = int(result.get(RTC_ACTION_HORIZON, len(result["actions"])))
 
-    def _bootstrap(self, obs: Dict) -> None:
+    def _bootstrap(self, obs: Observation) -> None:
         """Size the delay from a few unconstrained inferences, then start executing.
 
         Runs inside the first `infer()` call, which therefore returns before the runtime
         ever reaches `apply_action`: nothing is commanded while measuring.
         """
         cfg = self._config
-        if self._measured:
-            # A later episode: the delay is a property of this machine, not of the episode,
-            # and the server's graphs are already compiled. One blocking query is enough to
-            # get a chunk to execute.
-            total = 1
-        else:
-            total = cfg.warmup_steps + cfg.calibration_steps if cfg.calibration_steps else 1
+        total = cfg.warmup_steps + cfg.calibration_steps if cfg.calibration_steps and not self._measured else 0
         latencies = []
-        result = None
         chunk_id = 0  # 0 on the first query only: nothing is executing yet
         horizon = self._execution_horizon
         for i in range(total):
@@ -159,42 +238,30 @@ class RTCActionBroker(_base_policy.BasePolicy):
                 horizon=horizon,
             )
             chunk_id = int(result[RTC_CHUNK_ID])
-            # Constrain over the whole chunk until calibration produces a real horizon; the
-            # chunks all come from this same observation, so it costs nothing.
+            # Exercise the full soft overlap until the execution horizon is known.
             horizon = int(result.get(RTC_ACTION_HORIZON, len(result["actions"])))
             elapsed = time.perf_counter() - started
             if cfg.calibration_steps and i >= cfg.warmup_steps:
                 latencies.append(elapsed)
-            if self._measured:
-                logger.info("RTC re-arm: %.1f ms (reusing the measured delay)", elapsed * 1000)
-            else:
-                logger.info(
-                    "RTC warm start %d/%d: %.1f ms%s",
-                    i + 1,
-                    total,
-                    elapsed * 1000,
-                    "" if latencies else " (discarded)",
-                )
+            logger.info("RTC calibration request %d/%d: %.1f ms", i + 1, total, elapsed * 1000)
 
-        assert result is not None
-        self._action_horizon = int(result.get(RTC_ACTION_HORIZON, len(result["actions"])))
-        if latencies:
-            self._inference_delay = self._delay_from_latencies(latencies)
-        self._execution_horizon = self._resolve_execution_horizon()
-        self._calibrated = True
-        if not self._measured:
-            self._measured = True
-            logger.info(
-                "RTC calibrated: inference_delay=%d steps (%.0f ms @ %.1f Hz), execution_horizon=%d, chunk=%d",
-                self._inference_delay,
-                self._inference_delay / cfg.control_frequency * 1000,
-                cfg.control_frequency,
-                self._execution_horizon,
-                self._action_horizon,
-            )
-        # The last warm-start chunk is still aligned with step 0: same observation, and the
-        # robot has not been commanded since.
+        # Warmup outputs were never executed. Start an independent chunk at a fresh observation.
+        result = self._query(obs, prev_chunk_id=0, prefix_start=0, delay=0, horizon=0)
         self._install(result, cursor=0)
+        if latencies:
+            self._check_delay(math.ceil(max(latencies) * cfg.control_frequency))
+            if cfg.inference_delay is None:
+                self._inference_delay = self._delay_from_latencies(latencies)
+        if self._inference_delay >= self._action_horizon:
+            raise ValueError("inference_delay must leave a free step in the action horizon")
+        self._execution_horizon = self._resolve_execution_horizon()
+        self._measured = self._calibrated = True
+        logger.info(
+            "RTC delay=%d, execution horizon=%d, training maximum=%d",
+            self._inference_delay,
+            self._execution_horizon,
+            cfg.rtc_training_max_delay,
+        )
         self._last_request_step = self._step
 
     def _delay_from_steps(self, step_delays) -> int:
@@ -203,6 +270,7 @@ class RTCActionBroker(_base_policy.BasePolicy):
         # The epsilon stops float noise (4.0000000001) rounding up a whole step.
         steps = math.ceil(worst - 1e-9) + cfg.delay_margin_steps
         # Leave one step unconstrained, otherwise the new chunk is fully pinned.
+        self._check_delay(steps)
         return int(np.clip(steps, 0, max(self._action_horizon - 1, 0)))
 
     def _delay_from_latencies(self, latencies) -> int:
@@ -236,6 +304,7 @@ class RTCActionBroker(_base_policy.BasePolicy):
                 self._pending = None
 
         real_delay = self._step - self._pending_step
+        self._check_delay(real_delay)
         self._observed_delays.append(real_delay)
         if real_delay > self._inference_delay:
             logger.warning(
@@ -245,14 +314,14 @@ class RTCActionBroker(_base_policy.BasePolicy):
             )
         # The chunk is indexed from the step the request was issued, so index `real_delay`
         # is the step about to execute.
-        self._install(result, cursor=min(real_delay, self._action_horizon))
-        if self._config.adapt_delay and self._observed_delays:
+        self._install(result, cursor=real_delay)
+        if self._config.inference_delay is None and self._config.adapt_delay and self._observed_delays:
             self._inference_delay = self._delay_from_steps(self._observed_delays)
             if self._config.execution_horizon is None:
                 self._execution_horizon = self._resolve_execution_horizon()
 
-    def _maybe_launch(self, obs: Dict) -> None:
-        if self._pending is not None:
+    def _maybe_launch(self, obs: Observation) -> None:
+        if self._pending is not None or self._cursor < self._blended_until:
             return
         # Fire `inference_delay` steps before the execution horizon runs out, so the answer
         # lands on the boundary.
@@ -279,6 +348,7 @@ class RTCActionBroker(_base_policy.BasePolicy):
             if self._cursor >= len(self._chunk["actions"]):
                 raise RuntimeError("RTC: action queue still empty after refill; execution_horizon is too large.")
 
+        self._check_age(self._timestamps[self._cursor])
         index = self._cursor
         chunk_len = len(self._chunk["actions"])
 
@@ -289,17 +359,27 @@ class RTCActionBroker(_base_policy.BasePolicy):
             return x
 
         self._cursor += 1
-        return tree.map_structure(slicer, self._chunk)
+        action = tree.map_structure(slicer, self._chunk)
+        if self._config.max_observation_age_s is not None:
+            action["rtc/observed_at"] = self._timestamps[index]
+        return action
 
     @override
-    def infer(self, obs: Dict) -> Dict:  # noqa: UP006
+    def infer(self, obs: Observation) -> Dict:
+        """Consume one action; a callable observation is evaluated only when querying."""
         with self._lock:
+            if self._closed:
+                raise RuntimeError("RTC broker is closed")
+            if self._reset_required:
+                raise RuntimeError("Previous RTC session is still draining; reset or close the broker")
             if not self._calibrated:
                 self._bootstrap(obs)
             else:
                 self._step += 1
                 self._collect(block=False)
                 self._maybe_launch(obs)
+            if self._closed:
+                raise RuntimeError("RTC broker closed during inference")
             return self._pop()
 
     @override
@@ -307,7 +387,33 @@ class RTCActionBroker(_base_policy.BasePolicy):
         with self._lock:
             if self._pending is not None:
                 self._pending.cancel()
-                concurrent.futures.wait([self._pending], timeout=self._config.max_wait_s)
+                _, unfinished = concurrent.futures.wait([self._pending], timeout=self._config.max_wait_s)
+                if unfinished:
+                    self._reset_required = True
+                    raise RuntimeError("RTC request still running; close the broker before starting a new session")
             self._policy.reset()
             # Keep the calibration: it measures this machine, not this episode.
             self._reset_state(keep_calibration=True)
+
+    def close(self) -> None:
+        """End this session and interrupt a pending websocket receive."""
+        first_close = not self._closed
+        self._closed = True
+        try:
+            # Interrupt the transport before waiting for the control-loop caller.
+            close = getattr(self._policy, "close", None)
+            if first_close and close is not None:
+                close()
+            deadline = time.monotonic() + self._config.max_wait_s
+            if not self._lock.acquire(timeout=self._config.max_wait_s):
+                raise RuntimeError("RTC inference still running after transport close")
+            try:
+                if self._pending is not None:
+                    self._pending.cancel()
+                    _, unfinished = concurrent.futures.wait([self._pending], timeout=max(0, deadline - time.monotonic()))
+                    if unfinished:
+                        raise RuntimeError("RTC worker still running after transport close")
+            finally:
+                self._lock.release()
+        finally:
+            self._executor.shutdown(wait=False, cancel_futures=True)

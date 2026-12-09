@@ -137,7 +137,7 @@ def test_trained_mode_pins_the_prefix_exactly(pi05, trained_prefix_noise):
     assert not jnp.array_equal(actions[:, delay:], prev[:, delay:])
 
 
-def test_changing_delay_and_horizon_does_not_recompile():
+def test_changing_delay_horizon_and_overlap_does_not_recompile():
     config, model = _make_model(pi05=True)
     obs = config.fake_obs(1)
     noise = jax.random.normal(jax.random.key(1), (1, ACTION_HORIZON, ACTION_DIM))
@@ -160,10 +160,41 @@ def test_changing_delay_and_horizon_does_not_recompile():
             prev_chunk=prev,
             inference_delay=jnp.asarray(delay, dtype=jnp.int32),
             execution_horizon=jnp.asarray(horizon, dtype=jnp.int32),
+            prefix_valid_length=jnp.asarray(ACTION_HORIZON - delay, dtype=jnp.int32),
             rtc_config=rtc.RTCConfig(),
         )
     # A delay that changes every step must not retrigger compilation.
     assert jitted._cache_size() == 1  # noqa: SLF001
+
+
+@pytest.mark.parametrize("mode", [rtc.RTCMode.GUIDED, rtc.RTCMode.TRAINED])
+@pytest.mark.parametrize("valid", [0, 1, 3])
+def test_padding_values_cannot_constrain_the_sample(mode, valid):
+    config, model = _make_model(pi05=True)
+    sample = nnx_utils.module_jit(model.sample_actions, static_argnames=("rtc_config",))
+    obs = config.fake_obs(1)
+    noise = jax.random.normal(jax.random.key(1), (1, ACTION_HORIZON, ACTION_DIM))
+    prev = jax.random.normal(jax.random.key(2), noise.shape)
+    kwargs = {
+        "num_steps": 4,
+        "noise": noise,
+        "inference_delay": 7,
+        "execution_horizon": ACTION_HORIZON,
+        "prefix_valid_length": jnp.asarray(valid, dtype=jnp.int32),
+        "rtc_config": rtc.RTCConfig(mode=mode),
+    }
+    # The old chunk ended before the new horizon (and even before the requested delay).
+    # Arbitrary finite padding must not affect any output action, including valid ones.
+    first = sample(jax.random.key(0), obs, prev_chunk=prev, **kwargs)
+    different_padding = prev.at[:, valid:].set(20.0)
+    second = sample(jax.random.key(0), obs, prev_chunk=different_padding, **kwargs)
+    np.testing.assert_array_equal(first, second)
+    assert np.isfinite(first).all()
+
+    # Establish that this counterexample catches the original unmasked-padding behavior.
+    kwargs["prefix_valid_length"] = jnp.asarray(ACTION_HORIZON, dtype=jnp.int32)
+    unmasked = sample(jax.random.key(0), obs, prev_chunk=different_padding, **kwargs)
+    assert not np.allclose(first, unmasked)
 
 
 @pytest.mark.parametrize("pi05", [False, True])

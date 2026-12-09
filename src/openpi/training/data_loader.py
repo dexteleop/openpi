@@ -130,6 +130,8 @@ class FakeDataset(Dataset):
 def _create_single_torch_dataset(repo_id: str, data_config: _config.DataConfig, action_horizon: int) -> Dataset:
     """Create a torch dataset for a single LeRobot repo id."""
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    if data_config.ee_contract and dataset_meta.fps != data_config.ee_contract["control_frequency"]:
+        raise ValueError(f"Dataset fps={dataset_meta.fps} differs from EE control_frequency")
     dataset = lerobot_dataset.LeRobotDataset(
         repo_id,
         delta_timestamps={

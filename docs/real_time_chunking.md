@@ -100,26 +100,10 @@ python examples/teleavatar_v2/main.py --remote-host 127.0.0.1 --rtc
 
 The two numbers RTC needs are properties of your machine, not of the policy:
 
-- `inference_delay` — how many control steps one inference costs. The first
-  `inference_delay` steps of a new chunk are pinned hard: the robot has already executed
-  them and cannot take them back.
-- `execution_horizon` — how far ahead the chunk is committed. Beyond it the new chunk is
-  free to react to the new observation. It also sets the re-inference period.
+- `inference_delay` estimates the control steps consumed by one inference. TRAINED pins the valid overlap in this prefix. GUIDED gives those steps full guidance weight. Both modes mask time padding beyond the end of the previous chunk.
+- `execution_horizon` sets the end of the transition region and the refill cadence.
 
-Rather than guessing, the client measures them. The first `infer()` call runs
-`warmup_steps + calibration_steps` inferences and returns only when it is done, so nothing
-is commanded to the robot while measuring — on a platform where "stop publishing" means
-"safe stop", the arm simply holds. It then reports:
-
-```
-RTC calibrated: inference_delay=9 steps (200 ms @ 45.0 Hz), execution_horizon=18, chunk=30
-```
-
-`inference_delay = ceil(quantile(latencies) * control_frequency) + delay_margin_steps`,
-with `calibration_quantile=1.0` (worst case) by default — underestimating the delay leaves
-already-executed steps unconstrained, which is the failure you are trying to avoid. The
-delay keeps being tracked during the episode (`adapt_delay`), so a machine that gets
-slower under load is followed rather than trusted from startup.
+The first call discards the warmup and calibration results. It then acquires a fresh observation and requests an unconstrained execution chunk. With calibration disabled, startup costs one request. Calibration includes the observation supplier. The adaptive delay is `ceil(quantile(latencies) * control_frequency) + delay_margin_steps`. An explicit `inference_delay` stays fixed across calibration and online updates. A server with a positive training maximum rejects requests beyond that range. The EE client checks measured latency and the age of the observation used by each executable action.
 
 ## Weight schedule
 
@@ -161,8 +145,7 @@ Then serve with `--rtc.mode=TRAINED`. A `TRAINED` config on a checkpoint with
 ## Limitations
 
 - **JAX only.** The PyTorch port in `openpi/models_pytorch` raises `NotImplementedError`.
-- **One RTC client per server.** The server holds the previous chunk, and a mismatched
-  chunk id raises rather than silently guiding against the wrong history.
+- **One RTC client per server.** An RTC-enabled WebSocket server reserves the policy for the active connection and drops its history on disconnect.
 
 ## Delta actions
 
