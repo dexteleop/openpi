@@ -27,6 +27,14 @@ For installation, the fine-tuning workflow, and the shared data format, see the 
 
 ## 📦 Client Dependencies
 
+Create and activate the ROS2 Humble conda environment from [`environment.yml`](../../environment.yml), then install `openpi-client`:
+
+```bash
+conda env create -n teleavatar_client -f environment.yml
+conda activate teleavatar_client
+pip install -e packages/openpi-client
+```
+
 Camera decoding uses PyAV (`av`) to subscribe to the `FFMPEGPacket` topics. The dependency is already included in `environment.yml` — no extra installation needed. An NVIDIA GPU on the client is recommended to enable `hevc_cuvid` hardware decoding; otherwise decoding falls back to the CPU.
 
 ## 🔌 Robot-Side Setup

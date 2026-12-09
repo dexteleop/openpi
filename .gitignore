@@ -21,6 +21,8 @@ downloads/
 eggs/
 .eggs/
 lib/
+!examples/teleavatar_v2_sdk/lib/
+!examples/teleavatar_v2_ee_sdk/lib/
 lib64/
 parts/
 sdist/

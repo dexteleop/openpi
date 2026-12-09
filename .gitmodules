@@ -4,3 +4,6 @@
 [submodule "third_party/libero"]
 	path = third_party/libero
 	url = https://github.com/Lifelong-Robot-Learning/LIBERO.git
+[submodule "third_party/horus_sdk_demo"]
+	path = third_party/horus_sdk_demo
+	url = https://github.com/dexteleop/horus_sdk_demo.git

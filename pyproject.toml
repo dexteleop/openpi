@@ -133,5 +133,6 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
+pythonpath = [".", "src", "packages/openpi-client/src"]
 markers = ["manual: should be run manually."]
-testpaths = ["src", "scripts", "packages"]
+testpaths = ["src", "scripts", "packages", "examples/teleavatar_v2_ee", "examples/teleavatar_v2_ee_sdk"]

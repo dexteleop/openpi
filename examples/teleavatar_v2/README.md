@@ -28,6 +28,14 @@ For installation, the fine-tuning workflow, and the shared data format, see the 
 
 ## 📦 Client Dependencies
 
+Create and activate the ROS2 Humble conda environment from [`environment.yml`](../../environment.yml), then install `openpi-client`:
+
+```bash
+conda env create -n teleavatar_client -f environment.yml
+conda activate teleavatar_client
+pip install -e packages/openpi-client
+```
+
 Camera images arrive as an RTP/H.265 video stream (receiver implemented in [`rtp_video_interface.py`](rtp_video_interface.py)), which requires GStreamer and PyGObject. The current `environment.yml` already includes these dependencies; if your client environment was created from an older `environment.yml`, install them into the conda environment:
 
 ```bash

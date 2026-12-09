@@ -1,0 +1,24 @@
+[project]
+name = "teleavatar-v2-sdk-client"
+version = "0.1.0"
+description = "Lightweight Python 3.11 client environment for TeleAvatar V2 Joint and EE SDK deployment"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "av",
+    "openpi-client",
+    "pyarrow<21",
+    "pybind11",
+    "pyyaml",
+    "tyro",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.4",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+openpi-client = { path = "../../packages/openpi-client", editable = true }
