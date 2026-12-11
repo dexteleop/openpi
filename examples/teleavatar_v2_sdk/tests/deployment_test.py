@@ -1,6 +1,7 @@
 """M1-M4 offline deployment tests. Neither a robot nor a policy server is required."""
 
 from copy import deepcopy
+from dataclasses import FrozenInstanceError
 from fractions import Fraction
 import itertools
 import os
@@ -16,6 +17,7 @@ from unittest.mock import patch
 import av
 import numpy as np
 import pytest
+import tyro
 
 if __package__ and __package__.startswith("teleavatar_v2_sdk"):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -30,6 +32,7 @@ from examples.teleavatar_v2_sdk.lib.gripper import gripper_trigger_to_effort
 from examples.teleavatar_v2_sdk.lib.joint_safety import JointGuard
 from examples.teleavatar_v2_sdk.lib.joint_safety import JointLimits
 from examples.teleavatar_v2_sdk.lib.joint_safety import joints
+from examples.teleavatar_v2_sdk.lib.rollout_spool import StepRecord
 from examples.teleavatar_v2_sdk.lib.sdk_interface import JointSDKConfig
 from examples.teleavatar_v2_sdk.lib.sdk_interface import Phase
 from examples.teleavatar_v2_sdk.lib.sdk_interface import TeleavatarV2JointSDKInterface
@@ -83,6 +86,32 @@ assert r['complete'] and not r['commands_attempted']
     for script in ("main.py", "zero_sdk.py"):
         out = process(python, [HERE / script, "--help"], cwd=tmp_path)
         assert "--no-publish" in out.stdout
+        if script == "zero_sdk.py":
+            for flag in ("video-decoder", "video-queue", "resize-images", "enable-chassis", "chassis-limits", "prompt"):
+                assert flag not in out.stdout
+            assert "--advanced.control-frequency" in out.stdout
+        else:
+            assert "--video-decoder" in out.stdout and "--control-frequency" in out.stdout
+            assert "--help-advanced" in out.stdout
+            for flag in ("max-bytes", "listen-port", "issue-url", "perf-trace"):
+                assert flag not in out.stdout
+            full = process(python, [HERE / script, "--help-advanced"], cwd=tmp_path)
+            for flag in ("max-bytes", "listen-port", "issue-url", "perf-trace"):
+                assert f"--advanced.{flag}" in full.stdout and f"--{flag}" not in full.stdout
+
+
+def test_cli_maps_daily_and_advanced_sdk_options():
+    assert main.Args().to_sdk_config() == JointSDKConfig()
+    args = tyro.cli(main.Args, args=[
+        "--address", "robot", "--observe-only", "--advanced.max-bytes", "8192", "--advanced.video-queue", "latest_keyframe",
+    ])
+    assert args.to_sdk_config() == JointSDKConfig(
+        address="robot", observe_only=True, max_bytes=8192, video_queue="latest_keyframe",
+    )
+    home = tyro.cli(zero_sdk.Args, args=["--max-joint-vel", "0.3", "--advanced.control-frequency", "30"])
+    assert home.to_sdk_config() == JointSDKConfig(
+        max_joint_vel=0.3, measured_limit_tolerance=0.2, control_frequency=30, enable_chassis=False, joint_only=True,
+    )
 
 
 def test_native_fakeops_and_vendor_contracts(tmp_path):
@@ -480,14 +509,40 @@ class FakeVideo:
 
 def rig(args=None, clock=time.monotonic, *, joint_only=False):
     r, v = FakeRobot(clock), FakeVideo(clock)
-    interface = TeleavatarV2JointSDKInterface(args or main.Args(), robot=r, video=v, clock=clock, joint_only=joint_only)
+    config = (args or main.Args()).to_sdk_config()
+    interface = TeleavatarV2JointSDKInterface(config, robot=r, video=v, clock=clock, joint_only=joint_only)
     interface.connect()
     return interface, r, v
 
 
+def test_submit_returns_frozen_accepted_step():
+    interface, robot, _ = rig(main.Args(publish=True))
+    try:
+        interface.enable_output()
+        stamp = time.monotonic()
+        action = ACTION.copy()
+        action[0] += 0.3
+        record = interface.submit(action, stamp)
+        assert isinstance(record, StepRecord)
+        assert record.obs_mono_s == stamp <= record.submit_mono_s
+        with pytest.raises(FrozenInstanceError):
+            record.submit_mono_s = stamp
+        assert not record.action.flags.writeable
+        assert record.action[0] < action[0]
+        np.testing.assert_array_equal(joints(record.action), robot.writes[-1][0])
+        np.testing.assert_array_equal(record.grip_trigger, robot.writes[-1][1])
+        assert record.state["seq"] and record.video["session_epoch"] == record.state["session_epoch"]
+        assert all(not hasattr(interface, name) for name in ("capture_submit", "accepted_submits", "last_submit_context"))
+    finally:
+        interface.close()
+
+
 @pytest.mark.parametrize(("command_cap", "tracking_cap"), [(0.45, 0.50), (0.50, 0.45)])
 def test_soft_runtime_jump_obeys_native_feedback_bounds(command_cap, tracking_cap, caplog):
-    args = main.Args(publish=True, max_command_dev_rad=command_cap, max_tracking_error_rad=tracking_cap)
+    args = main.Args(
+        publish=True,
+        advanced=main.AdvancedArgs(max_command_dev_rad=command_cap, max_tracking_error_rad=tracking_cap),
+    )
     interface, robot, _ = rig(args)
     target = ACTION.copy()
     target[1] -= 0.9
@@ -562,7 +617,7 @@ def test_wire_observation_repeat_sequence_and_expiry():
 
 def test_partial_joint_feedback_uses_each_arms_values_and_age():
     now = 100.0
-    interface, robot, _ = rig(main.Args(sensor_timeout=1), clock=lambda: now)
+    interface, robot, _ = rig(main.Args(advanced=main.AdvancedArgs(sensor_timeout=1)), clock=lambda: now)
     mask = 128
 
     def partial(s):
@@ -656,7 +711,7 @@ def test_probe_clears_joint_cache_on_epoch_change():
     ],
 )
 def test_faults_before_admission(failure, msg):
-    cfg = main.Args(publish=True, max_source_skew=0.01, strict_guards=failure == "skew")
+    cfg = main.Args(publish=True, strict_guards=failure == "skew", advanced=main.AdvancedArgs(max_source_skew=0.01))
     i, r, v = rig(cfg)
     if failure == "video_stale":
         v.age = 2.5
@@ -753,17 +808,21 @@ class Policy:
 
 @pytest.mark.parametrize("rtc", [False, True])
 @pytest.mark.parametrize("publish", [False, True])
-def test_playback_end_to_end(*, rtc, publish):
+@pytest.mark.parametrize("strict", [False, True])
+def test_playback_end_to_end(*, rtc, publish, strict):
     args = main.Args(
         publish=publish,
         rtc=rtc,
         max_steps=9,
+        strict_guards=strict,
         smooth_takeoff=False,
-        rtc_execution_horizon=3,
-        rtc_inference_delay=1,
-        rtc_warmup_steps=1,
-        rtc_calibration_steps=1,
         open_loop_horizon=3,
+        advanced=main.AdvancedArgs(
+            rtc_execution_horizon=3,
+            rtc_inference_delay=1,
+            rtc_warmup_steps=1,
+            rtc_calibration_steps=1,
+        ),
     )
     i, r, _ = rig(args)
     p = Policy(args, i, r)
@@ -779,13 +838,16 @@ def test_playback_end_to_end(*, rtc, publish):
     i.close()
     assert len(r.writes) == (9 if publish else 0)
     assert r.log.index("stop") < r.log.index("policy.close") < r.log.index("close")
-    assert len(preflights) >= 2
+    if strict:
+        assert len(preflights) >= 2
+    else:
+        assert preflights == []
     if rtc:
         assert any("rtc-infer" in thread for thread, _ in p.queries)
         assert len(p.queries) >= 4
         assert p.queries[0][1]["rtc/prev_chunk_id"] == 0
         assert p.queries[2][1]["rtc/prev_chunk_id"] == 0
-    else:
+    elif strict:
         assert len(preflights[0]) == 12
         assert preflights[1][0, 0] == pytest.approx(preflights[0][2, 0])
     if publish:
@@ -802,10 +864,12 @@ def test_playback_fault_cleanup(fault):
         smooth_takeoff=False,
         max_steps=1,
         rtc=fault in ("prefix", "trained_delay"),
-        rtc_inference_delay=1,
-        rtc_calibration_steps=0,
-        require_authority_flag=fault == "authority",
-        sensor_timeout=0.05 if fault == "stale" else 1.0,
+        advanced=main.AdvancedArgs(
+            rtc_inference_delay=1,
+            rtc_calibration_steps=0,
+            require_authority_flag=fault == "authority",
+            sensor_timeout=0.05 if fault == "stale" else 1.0,
+        ),
     )
     i, r, _ = rig(args)
     p = Policy(args, i, r)
@@ -1273,7 +1337,7 @@ def test_soft_chassis_limits_in_preflight_and_submit(caplog):
 
 def test_recovered_gop_invalidates_pending_policy_chunk():
     # Strict mode immediately aborts on any video discontinuity.
-    i, r, v = rig(main.Args(publish=True, strict_video_continuity=True))
+    i, r, v = rig(main.Args(publish=True, advanced=main.AdvancedArgs(strict_video_continuity=True)))
     i.enable_output()
     stamp = i.get_policy_observation("")["_ee_observed_at"]
     v.generation += 1
@@ -1282,7 +1346,7 @@ def test_recovered_gop_invalidates_pending_policy_chunk():
     assert not r.writes
     i.close()
     # Default practical mode allows transient single-frame video recovery within sensor_timeout.
-    i2, r2, v2 = rig(main.Args(publish=True, strict_video_continuity=False))
+    i2, r2, v2 = rig(main.Args(publish=True, advanced=main.AdvancedArgs(strict_video_continuity=False)))
     i2.enable_output()
     stamp2 = i2.get_policy_observation("")["_ee_observed_at"]
     v2.generation += 1
@@ -1292,7 +1356,7 @@ def test_recovered_gop_invalidates_pending_policy_chunk():
 
 
 def test_optional_slow_takeoff():
-    i, _, _ = rig(main.Args(publish=True, takeoff_max_vel=0.1))
+    i, _, _ = rig(main.Args(publish=True, advanced=main.AdvancedArgs(takeoff_max_vel=0.1)))
     i.enable_output()
     action = ACTION.copy()
     action[0] += 0.01
@@ -1549,10 +1613,10 @@ def test_late_wake_and_inference_cadence(monkeypatch, caplog, *, rtc):
     original = interface.submit
 
     def submit(*a, **kw):
-        stamp = original(*a, **kw)
-        submitted.append(stamp)
+        record = original(*a, **kw)
+        submitted.append(record.submit_mono_s)
         clock.t += 0.25 * period
-        return stamp
+        return record
 
     interface.submit = submit
     infer = policy.infer
@@ -1591,12 +1655,14 @@ def test_rtc_broker_and_decoder_timeout_retain_original(monkeypatch):
 
     args = main.Args(
         rtc=True,
-        rtc_warmup_steps=0,
-        rtc_calibration_steps=0,
-        rtc_inference_delay=1,
-        rtc_execution_horizon=2,
-        rtc_max_wait_s=0.03,
         max_steps=4,
+        advanced=main.AdvancedArgs(
+            rtc_warmup_steps=0,
+            rtc_calibration_steps=0,
+            rtc_inference_delay=1,
+            rtc_execution_horizon=2,
+            rtc_max_wait_s=0.03,
+        ),
     )
     interface, robot, video = rig(args)
     client = Policy(args, interface, robot)
@@ -1780,10 +1846,12 @@ def test_rtc_warmup_is_discarded_before_hold():
         publish=True,
         rtc=True,
         max_steps=1,
-        rtc_warmup_steps=2,
-        rtc_calibration_steps=1,
-        rtc_inference_delay=1,
-        rtc_execution_horizon=4,
+        advanced=main.AdvancedArgs(
+            rtc_warmup_steps=2,
+            rtc_calibration_steps=1,
+            rtc_inference_delay=1,
+            rtc_execution_horizon=4,
+        ),
     )
     interface, robot, _ = rig(args)
     policy = Policy(args, interface, robot)
@@ -1824,10 +1892,10 @@ def test_ergonomic_defaults_layout_autolock_fsm_and_boundary_home():
     v.feed(dict(p, seq=9, timestamp_us=2, layout_version=3))
     assert v.stats["invalid_layout"] == 1
     # allowed_fsm permits UNSPECIFIED(0) when configured, but still rejects ERROR(1) and single-arm(5/6).
-    main.Args(allowed_fsm=(0, 4, 7, 8)).validate()
+    main.Args(advanced=main.AdvancedArgs(allowed_fsm=(0, 4, 7, 8))).validate()
     for bad in (1, 5, 6):
         with pytest.raises(ValueError, match="FSM"):
-            main.Args(allowed_fsm=(bad,)).validate()
+            main.Args(advanced=main.AdvancedArgs(allowed_fsm=(bad,))).validate()
     # zero_sdk allows starting from a joint resting slightly past limit (within measured_limit_tolerance).
     limits = JointLimits.load(margin=0.0)
     args = zero_sdk.Args()
@@ -1918,12 +1986,14 @@ def test_perf_recorder_open_loop_rtc_and_analyzer(tmp_path):
             rtc=rtc,
             max_steps=6,
             open_loop_horizon=4,
-            rtc_warmup_steps=1,
-            rtc_calibration_steps=1,
-            rtc_inference_delay=1,
-            rtc_execution_horizon=4,
-            perf_trace=str(trace_path),
-            perf_plot=str(plot_path),
+            advanced=main.AdvancedArgs(
+                rtc_warmup_steps=1,
+                rtc_calibration_steps=1,
+                rtc_inference_delay=1,
+                rtc_execution_horizon=4,
+                perf_trace=str(trace_path),
+                perf_plot=str(plot_path),
+            ),
         )
         i, r, _ = rig(args)
         client = Policy(args, i, r)
@@ -1959,10 +2029,12 @@ def test_smooth_takeoff_ramps_and_rejects_excessive_or_disabled(*, rtc, monkeypa
         enable_chassis=True,
         max_steps=3,
         open_loop_horizon=3,
-        rtc_warmup_steps=1,
-        rtc_calibration_steps=1,
-        rtc_inference_delay=1,
-        rtc_execution_horizon=3,
+        advanced=main.AdvancedArgs(
+            rtc_warmup_steps=1,
+            rtc_calibration_steps=1,
+            rtc_inference_delay=1,
+            rtc_execution_horizon=3,
+        ),
     )
     i, r, _ = rig(args)
     target_action = np.r_[ACTION, 0.05, 0.05, 0.05]
@@ -2003,10 +2075,12 @@ def test_smooth_takeoff_ramps_and_rejects_excessive_or_disabled(*, rtc, monkeypa
         smooth_takeoff=True,
         max_steps=2,
         open_loop_horizon=2,
-        rtc_warmup_steps=0,
-        rtc_calibration_steps=0,
-        rtc_inference_delay=1,
-        rtc_execution_horizon=3,
+        advanced=main.AdvancedArgs(
+            rtc_warmup_steps=0,
+            rtc_calibration_steps=0,
+            rtc_inference_delay=1,
+            rtc_execution_horizon=3,
+        ),
     )
     i2, r2, _ = rig(args_big)
     big = ACTION.copy()
@@ -2026,10 +2100,12 @@ def test_smooth_takeoff_ramps_and_rejects_excessive_or_disabled(*, rtc, monkeypa
         smooth_takeoff=False,
         max_steps=2,
         open_loop_horizon=2,
-        rtc_warmup_steps=0,
-        rtc_calibration_steps=0,
-        rtc_inference_delay=1,
-        rtc_execution_horizon=3,
+        advanced=main.AdvancedArgs(
+            rtc_warmup_steps=0,
+            rtc_calibration_steps=0,
+            rtc_inference_delay=1,
+            rtc_execution_horizon=3,
+        ),
     )
     i3, r3, _ = rig(args_off)
     mid = ACTION.copy()
@@ -2054,10 +2130,12 @@ def test_dry_run_smooth_takeoff_accepts_within_takeoff_dev(*, rtc):
         smooth_takeoff=True,
         max_steps=3,
         open_loop_horizon=3,
-        rtc_warmup_steps=0,
-        rtc_calibration_steps=0,
-        rtc_inference_delay=1,
-        rtc_execution_horizon=3,
+        advanced=main.AdvancedArgs(
+            rtc_warmup_steps=0,
+            rtc_calibration_steps=0,
+            rtc_inference_delay=1,
+            rtc_execution_horizon=3,
+        ),
     )
     i, r, _ = rig(args)
     target = ACTION.copy()
@@ -2126,7 +2204,7 @@ def test_transient_gop_discontinuity_recovers_or_fails_strict():
     r.take_video_frame = lambda ms: (time.sleep(min(ms / 1000.0, 0.01)), None)[1]
     v = SDKH265VideoInterface(r, sensor_timeout=2.0, decoder_factory=lambda _: ImmediateCodec())
     i = TeleavatarV2JointSDKInterface(
-        main.Args(publish=True, strict_video_continuity=False, sensor_timeout=2.0), robot=r, video=v
+        JointSDKConfig(publish=True, strict_video_continuity=False, sensor_timeout=2.0), robot=r, video=v
     )
     i.connect()
     try:
@@ -2154,7 +2232,7 @@ def test_transient_gop_discontinuity_recovers_or_fails_strict():
     r2.take_video_frame = lambda ms: (time.sleep(min(ms / 1000.0, 0.01)), None)[1]
     v2 = SDKH265VideoInterface(r2, sensor_timeout=2.0, decoder_factory=lambda _: ImmediateCodec())
     i2 = TeleavatarV2JointSDKInterface(
-        main.Args(publish=True, strict_video_continuity=True, sensor_timeout=2.0), robot=r2, video=v2
+        JointSDKConfig(publish=True, strict_video_continuity=True, sensor_timeout=2.0), robot=r2, video=v2
     )
     i2.connect()
     try:
@@ -2237,8 +2315,17 @@ def test_actionable_joint_safety_diagnostics():
 @pytest.mark.parametrize("strict", [False, True])
 def test_takeoff_uses_fresh_live_observation_for_ood_chunk(*, rtc, strict):
     args = main.Args(
-        publish=True, rtc=rtc, strict_guards=strict, max_steps=1, open_loop_horizon=2,
-        rtc_warmup_steps=0, rtc_calibration_steps=0, rtc_inference_delay=1, rtc_execution_horizon=3,
+        publish=True,
+        rtc=rtc,
+        strict_guards=strict,
+        max_steps=1,
+        open_loop_horizon=2,
+        advanced=main.AdvancedArgs(
+            rtc_warmup_steps=0,
+            rtc_calibration_steps=0,
+            rtc_inference_delay=1,
+            rtc_execution_horizon=3,
+        ),
     )
     interface, robot, _ = rig(args)
     policy = Policy(args, interface, robot)
@@ -2346,7 +2433,7 @@ def test_enable_chassis_disables_motion_phase_gop_wait():
     r_ch.take_video_frame = lambda ms: (time.sleep(min(ms / 1000.0, 0.01)), None)[1]
     v_ch = SDKH265VideoInterface(r_ch, sensor_timeout=2.0, decoder_factory=lambda _: ImmediateCodec())
     i_ch = TeleavatarV2JointSDKInterface(
-        main.Args(publish=True, enable_chassis=True, strict_video_continuity=False, sensor_timeout=2.0),
+        JointSDKConfig(publish=True, enable_chassis=True, strict_video_continuity=False, sensor_timeout=2.0),
         robot=r_ch,
         video=v_ch,
     )
@@ -2372,7 +2459,7 @@ def test_enable_chassis_disables_motion_phase_gop_wait():
     r_arm.take_video_frame = lambda ms: (time.sleep(min(ms / 1000.0, 0.01)), None)[1]
     v_arm = SDKH265VideoInterface(r_arm, sensor_timeout=2.0, decoder_factory=lambda _: ImmediateCodec())
     i_arm = TeleavatarV2JointSDKInterface(
-        main.Args(publish=True, enable_chassis=False, strict_video_continuity=False, sensor_timeout=2.0),
+        JointSDKConfig(publish=True, enable_chassis=False, strict_video_continuity=False, sensor_timeout=2.0),
         robot=r_arm,
         video=v_arm,
     )
@@ -2404,8 +2491,11 @@ def test_enable_chassis_disables_motion_phase_gop_wait():
 @pytest.mark.parametrize("smooth", [False, True])
 def test_open_loop_cold_start_before_admission(*, smooth):
     args = main.Args(
-        publish=True, smooth_takeoff=smooth, sensor_timeout=0.08, initial_action_timeout=0.08,
-        open_loop_horizon=2, max_steps=3,
+        publish=True,
+        smooth_takeoff=smooth,
+        open_loop_horizon=2,
+        max_steps=3,
+        advanced=main.AdvancedArgs(sensor_timeout=0.08, initial_action_timeout=0.08),
     )
     interface, robot, _ = rig(args)
     policy = Policy(args, interface, robot)

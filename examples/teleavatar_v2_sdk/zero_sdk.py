@@ -1,6 +1,6 @@
 """Return both arms to the versioned TeleAvatar home posture."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import sys
@@ -22,17 +22,47 @@ RIGHT = (-0.50, -0.92, 0.52, -1.28, 0.32, 0.55, -0.52)
 
 
 @dataclass
-class Args(JointSDKConfig):
+class AdvancedArgs:
+    control_frequency: float = JointSDKConfig.control_frequency
+    sensor_timeout: float = JointSDKConfig.sensor_timeout
+    log_dir: str = JointSDKConfig.log_dir
+    ready_timeout: float = JointSDKConfig.ready_timeout
+    initial_data_timeout: float = JointSDKConfig.initial_data_timeout
+    allowed_fsm: tuple[int, ...] = JointSDKConfig.allowed_fsm
+    require_authority_flag: bool = JointSDKConfig.require_authority_flag
+    strict_guards: bool = JointSDKConfig.strict_guards
+
+
+@dataclass
+class Args:
+    """Return both arms to the home posture. Add --publish to execute the move."""
+
+    address: str = JointSDKConfig.address
+    pki_dir: str = JointSDKConfig.pki_dir
+    cert_path: str = JointSDKConfig.cert_path
+    key_path: str = JointSDKConfig.key_path
+    tls: str = JointSDKConfig.tls
+    cert_environment: str = JointSDKConfig.cert_environment
+    publish: bool = JointSDKConfig.publish
     max_joint_vel: float = 0.4
-    measured_limit_tolerance: float = 0.2
-    left_home: tuple[float, ...] = LEFT
-    right_home: tuple[float, ...] = RIGHT
+    #: Minimum travel time in seconds.
     duration: float = 3.0
     total_timeout: float = 25.0
+    left_home: tuple[float, ...] = LEFT
+    right_home: tuple[float, ...] = RIGHT
+    measured_limit_tolerance: float = 0.2
+    advanced: AdvancedArgs = field(default_factory=AdvancedArgs)
+
+    def to_sdk_config(self) -> JointSDKConfig:
+        return JointSDKConfig(
+            address=self.address, pki_dir=self.pki_dir, cert_path=self.cert_path, key_path=self.key_path,
+            tls=self.tls, cert_environment=self.cert_environment, publish=self.publish,
+            max_joint_vel=self.max_joint_vel, measured_limit_tolerance=self.measured_limit_tolerance,
+            enable_chassis=False, joint_only=True, **vars(self.advanced),
+        )
 
     def validate(self):
-        super().validate()
-        if self.enable_chassis or len(self.left_home) != 7 or len(self.right_home) != 7:
+        if len(self.left_home) != 7 or len(self.right_home) != 7:
             raise ValueError("Home requires two seven-axis arms")
         if not 0 < self.total_timeout < np.inf or not 0 <= self.duration < np.inf:
             raise ValueError("Invalid home timeout or duration")
@@ -47,16 +77,16 @@ def home_path(q_start, target, args, guard):
     duration = max(
         args.duration,
         np.max(np.abs(target - start_safe) / speed),
-        travel / (args.max_step_rad * args.control_frequency),
+        travel / (guard.max_step_rad * args.advanced.control_frequency),
     )
-    n = max(1, math.ceil(duration * args.control_frequency))
-    if n / args.control_frequency + 0.5 > args.total_timeout:
+    n = max(1, math.ceil(duration * args.advanced.control_frequency))
+    if n / args.advanced.control_frequency + 0.5 > args.total_timeout:
         raise ValueError("Home trajectory exceeds total timeout")
     q = np.linspace(start_safe, target, n + 1)[1:]
     actions = np.zeros((n, 16))
     actions[:, :7], actions[:, 8:15] = q[:, :7], q[:, 7:]
-    guard.preflight(actions, measured=q_start, previous=start_safe, dt=1 / args.control_frequency)
-    return actions, travel, n / args.control_frequency
+    guard.preflight(actions, measured=q_start, previous=start_safe, dt=1 / args.advanced.control_frequency)
+    return actions, travel, n / args.advanced.control_frequency
 
 
 def run(args, interface):
@@ -72,7 +102,7 @@ def run(args, interface):
     print(HOME_VERSION, "q_start", start, "target", target, "max travel (rad)", travel, "safe duration (s)", duration)
     if not args.publish:
         return
-    period = 1.0 / args.control_frequency
+    period = 1.0 / args.advanced.control_frequency
     next_tick = time.monotonic()
     for i in range(len(actions)):
         now = time.monotonic()
@@ -105,9 +135,9 @@ def run(args, interface):
                 (state["session_epoch"] == 0 or state["session_epoch"] == interface.identity[1])
                 and (interface.state_epoch is None or state["session_epoch"] == interface.state_epoch)
                 and len(state["arm"]) == 2
-                and 0 <= now - stamp <= args.sensor_timeout
+                and 0 <= now - stamp <= args.advanced.sensor_timeout
             ):
-                arms, last_stamp = fresh_joint_feedback(state, joint_cache, stamp, now, args.sensor_timeout)
+                arms, last_stamp = fresh_joint_feedback(state, joint_cache, stamp, now, args.advanced.sensor_timeout)
             else:
                 joint_cache = [None, None]
             if arms is None or not (
@@ -131,7 +161,7 @@ def run(args, interface):
             and last_stamp is not None
             and last_stamp - stable >= 0.5
             and all(source_advanced)
-            and time.monotonic() - last_stamp <= args.sensor_timeout
+            and time.monotonic() - last_stamp <= args.advanced.sensor_timeout
             and time.monotonic() < deadline
             and not interface.robot.latched()
         ):
@@ -142,7 +172,8 @@ def run(args, interface):
 
 
 def main(args):
-    interface = TeleavatarV2JointSDKInterface(args, joint_only=True)
+    args.validate()
+    interface = TeleavatarV2JointSDKInterface(args.to_sdk_config())
     try:
         interface.guard.limits.check(np.array((*args.left_home, *args.right_home)))
         interface.connect()

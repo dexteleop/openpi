@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import time
 import traceback
+from typing import Literal
 
 import numpy as np
 
@@ -33,36 +34,107 @@ LOGGER = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass
-class Args(JointSDKConfig):
-    observe_only: bool = False
-    screenshot_dir: str = ""
+class AdvancedArgs:
+    """Session tuning, certificate enrollment, video queues and diagnostics."""
+
+    listen_port: int = JointSDKConfig.listen_port
+    server_cert: str = JointSDKConfig.server_cert
+    server_key: str = JointSDKConfig.server_key
+    client_ca: str = JointSDKConfig.client_ca
+    log_dir: str = JointSDKConfig.log_dir
+    platform_code: str = JointSDKConfig.platform_code
+    hardware_id: str = JointSDKConfig.hardware_id
+    login_url: str = JointSDKConfig.login_url
+    issue_url: str = JointSDKConfig.issue_url
+    http_timeout_ms: int = JointSDKConfig.http_timeout_ms
+    sensor_timeout: float = JointSDKConfig.sensor_timeout
+    max_sensor_skew: float = JointSDKConfig.max_sensor_skew
+    max_source_skew: float | None = JointSDKConfig.max_source_skew
+    initial_action_timeout: float = JointSDKConfig.initial_action_timeout
+    action_lease: float = JointSDKConfig.action_lease
+    writer_progress_timeout: float = JointSDKConfig.writer_progress_timeout
+    ready_timeout: float = JointSDKConfig.ready_timeout
+    initial_data_timeout: float = JointSDKConfig.initial_data_timeout
+    takeoff_max_vel: float | None = JointSDKConfig.takeoff_max_vel
+    max_takeoff_dev_rad: float = JointSDKConfig.max_takeoff_dev_rad
+    max_command_dev_rad: float = JointSDKConfig.max_command_dev_rad
+    max_tracking_error_rad: float = JointSDKConfig.max_tracking_error_rad
+    soft_margin: float = JointSDKConfig.soft_margin
+    clip_to_limits: bool = JointSDKConfig.clip_to_limits
+    hard_limit_tolerance: float = JointSDKConfig.hard_limit_tolerance
+    measured_limit_tolerance: float = JointSDKConfig.measured_limit_tolerance
+    allowed_fsm: tuple[int, ...] = JointSDKConfig.allowed_fsm
+    require_authority_flag: bool = JointSDKConfig.require_authority_flag
+    layout_version: int | None = JointSDKConfig.layout_version
+    video_queue: str = JointSDKConfig.video_queue
+    max_frames: int = JointSDKConfig.max_frames
+    max_bytes: int = JointSDKConfig.max_bytes
+    strict_video_continuity: bool = JointSDKConfig.strict_video_continuity
+    strict_manifest: bool = JointSDKConfig.strict_manifest
+    strict_contract: bool = JointSDKConfig.strict_contract
     hold_only: bool = False
     packet_trace: str = ""
     perf_trace: str = ""
     perf_plot: str = ""
-    record_rollout: str = ""
-    rollout_video_codec: str = "auto"
-    rollout_keep_raw: bool = True
-    remote_host: str = "127.0.0.1"
-    remote_port: int = 8000
     ws_connect_timeout: float = 30.0
-    ws_request_timeout: float = 120.0
-    smooth_takeoff: bool = True
-    takeoff_ramp_vel: float = 1.0
-    prompt: str = "perform the manipulation task"
-    open_loop_horizon: int = 10
     chunk_blend_steps: int = 4
-    rtc: bool = False
     rtc_warmup_steps: int = 2
     rtc_calibration_steps: int = 5
     rtc_inference_delay: int | None = None
     rtc_execution_horizon: int | None = None
     rtc_blend_steps: int = 5
     rtc_max_wait_s: float = 2.0
+
+
+@dataclasses.dataclass
+class _DailyArgs:
+    address: str = JointSDKConfig.address
+    pki_dir: str = JointSDKConfig.pki_dir
+    cert_path: str = JointSDKConfig.cert_path
+    key_path: str = JointSDKConfig.key_path
+    tls: str = JointSDKConfig.tls
+    cert_environment: str = JointSDKConfig.cert_environment
+    remote_host: str = "127.0.0.1"
+    remote_port: int = 8000
+    prompt: str = "perform the manipulation task"
+    #: Send motion commands to the robot.
+    publish: bool = JointSDKConfig.publish
+    rtc: bool = False
+    enable_chassis: bool = JointSDKConfig.enable_chassis
+    chassis_limits: tuple[float, float, float] = JointSDKConfig.chassis_limits
+    record_rollout: str = ""  # Dataset directory for LeRobot episodes.
+    #: Offline encoder for the recorded camera views.
+    rollout_video_codec: str = "auto"
+    rollout_keep_raw: bool = True
+    #: Playback steps (0 runs until interrupted).
     max_steps: int = 0
+    observe_only: bool = JointSDKConfig.observe_only
+    screenshot_dir: str = ""
+    control_frequency: float = JointSDKConfig.control_frequency
+    open_loop_horizon: int = 10
+    smooth_takeoff: bool = True
+    takeoff_ramp_vel: float = 1.0
+    #: Maximum joint velocity in rad/s.
+    max_joint_vel: float = JointSDKConfig.max_joint_vel
+    #: Maximum joint displacement per control tick in radians.
+    max_step_rad: float = JointSDKConfig.max_step_rad
+    strict_guards: bool = JointSDKConfig.strict_guards
+    ws_request_timeout: float = 120.0
+    video_decoder: Literal["hevc", "hevc_cuvid", "auto"] = JointSDKConfig.video_decoder
+    resize_images: bool = JointSDKConfig.resize_images
+
+
+@dataclasses.dataclass
+class Args(_DailyArgs):
+    advanced: AdvancedArgs = dataclasses.field(default_factory=AdvancedArgs)
+
+    def to_sdk_config(self) -> JointSDKConfig:
+        options = vars(self) | vars(self.advanced)
+        fields = dataclasses.fields(JointSDKConfig)
+        return JointSDKConfig(**{field.name: options[field.name] for field in fields if field.name in options})
 
     def validate(self):
-        super().validate()
+        self.to_sdk_config().validate()
         if not 0 < self.takeoff_ramp_vel < math.inf:
             raise ValueError("Invalid takeoff ramp velocity")
 
@@ -148,7 +220,7 @@ class DeploymentSession:
 
     def arm_rollout(self, args):
         if args.record_rollout:
-            from examples.teleavatar_v2_sdk.lib.rollout_recorder import RolloutRecorder
+            from examples.teleavatar_v2_sdk.lib.rollout_spool import RolloutRecorder
 
             self.rollout = RolloutRecorder(args, self.interface)
 
@@ -233,21 +305,24 @@ class OpenLoopBroker:
         if self.cursor == len(self.chunk):
             obs = supplier()
             stamp = obs.pop("_ee_observed_at")
-            actions = self.policy.infer(obs)["actions"].copy()
-            entered = time.monotonic()
+            actions = self.policy.infer(obs)["actions"]
             previous = self.chunk[-1].copy() if self.cursor else None
-            if previous is not None and self.interface.config.publish:
-                q = self.interface.robot.last_command()
+            if previous is not None:
+                q = self.interface.previous(joints(previous))
                 previous[:7], previous[8:15] = q[:7], q[7:]
             chunk = blend_joint_chunk_start(previous, actions[:self.horizon], self.blend_steps)
-            actions[:len(chunk)] = chunk
-            self.chunk = self.interface.preflight(actions)[:self.horizon]
+            if self.interface.config.strict_guards:
+                entered = time.monotonic()
+                actions = actions.copy()
+                actions[:len(chunk)] = chunk
+                chunk = self.interface.preflight(actions)[:self.horizon]
+                preflight_ms = (time.monotonic() - entered) * 1000
+            self.chunk = chunk
             stamps = np.full(len(chunk), stamp)
             if previous is not None and len(chunk) > 1 and self.blend_steps:
                 mixed = max(1, min(len(chunk), self.blend_steps) - 1)
                 stamps[:mixed] = min(stamp, self.stamps[-1])
             self.stamps, self.cursor = stamps, 0
-            preflight_ms = (time.monotonic() - entered) * 1000
         i = self.cursor
         self.cursor += 1
         return {"actions": self.chunk[i], "rtc/observed_at": self.stamps[i], "preflight_ms": preflight_ms}
@@ -262,7 +337,7 @@ def ramp_to_pose(args, interface, target_action):
     if args.strict_guards:
         interface.guard.check_takeoff(np.abs(delta))
     period = 1 / args.control_frequency
-    eff_vel = min(args.takeoff_ramp_vel, args.takeoff_max_vel or math.inf, args.max_joint_vel)
+    eff_vel = min(args.takeoff_ramp_vel, args.advanced.takeoff_max_vel or math.inf, args.max_joint_vel)
     step_cap = 0.95 * np.minimum(args.max_step_rad, np.minimum(interface.guard.limits.velocity, eff_vel) * period)
     n = math.ceil(np.max(np.abs(delta) / step_cap))
     if n == 0 and not target[[7, 15]].any():
@@ -277,7 +352,8 @@ def ramp_to_pose(args, interface, target_action):
         q = start + alpha * delta
         wp[:7], wp[8:15], wp[[7, 15]] = q[:7], q[7:], alpha * target[[7, 15]]
         _, _, observed = interface.measured()
-        last = interface.submit(wp, observed, not_before=None if last is None else last + 0.8 * period)
+        record = interface.submit(wp, observed, not_before=None if last is None else last + 0.8 * period)
+        last = record.submit_mono_s
         deadline = _next_deadline(deadline, period, last)
     interface.wait_for_last_target()
     LOGGER.info("Smooth takeoff complete (%d steps, %.3f rad)", n, np.max(np.abs(delta)))
@@ -285,41 +361,41 @@ def ramp_to_pose(args, interface, target_action):
 
 
 def _make_broker(args, interface, policy, meta):
+    advanced = args.advanced
     if not args.rtc:
         if meta.get("action_horizon", args.open_loop_horizon) < args.open_loop_horizon:
             raise ValueError("Open-loop horizon exceeds server action_horizon")
-        return OpenLoopBroker(policy, interface, args.open_loop_horizon, args.chunk_blend_steps)
+        return OpenLoopBroker(policy, interface, args.open_loop_horizon, advanced.chunk_blend_steps)
 
     from openpi_client.rtc import RTCActionBroker
     from openpi_client.rtc import RTCBrokerConfig
 
     horizon = meta.get("action_horizon")
     if horizon is not None:
-        if args.rtc_inference_delay is not None and not 0 <= args.rtc_inference_delay < horizon:
+        if advanced.rtc_inference_delay is not None and not 0 <= advanced.rtc_inference_delay < horizon:
             raise ValueError("RTC inference delay must leave a free action")
         if (
-            args.rtc_execution_horizon is not None
-            and not (args.rtc_inference_delay or 0) < args.rtc_execution_horizon <= horizon
+            advanced.rtc_execution_horizon is not None
+            and not (advanced.rtc_inference_delay or 0) < advanced.rtc_execution_horizon <= horizon
         ):
             raise ValueError("RTC execution horizon outside handshake bounds")
     config = RTCBrokerConfig(
         control_frequency=args.control_frequency,
-        warmup_steps=args.rtc_warmup_steps,
-        calibration_steps=args.rtc_calibration_steps,
-        inference_delay=args.rtc_inference_delay,
-        execution_horizon=args.rtc_execution_horizon,
-        max_wait_s=args.rtc_max_wait_s,
-        blend_steps=args.rtc_blend_steps,
-        max_observation_age_s=args.sensor_timeout,
+        warmup_steps=advanced.rtc_warmup_steps,
+        calibration_steps=advanced.rtc_calibration_steps,
+        inference_delay=advanced.rtc_inference_delay,
+        execution_horizon=advanced.rtc_execution_horizon,
+        max_wait_s=advanced.rtc_max_wait_s,
+        blend_steps=advanced.rtc_blend_steps,
+        max_observation_age_s=advanced.sensor_timeout,
         rtc_training_max_delay=meta.get("rtc_training_max_delay", 0),
     )
-    return RTCActionBroker(
-        policy,
-        config,
-        chunk_validator=lambda actions: (
-            interface.preflight(actions) if not args.publish or interface.phase != Phase.READ_ONLY else None
-        ),
-    )
+
+    def validate_chunk_for_phase(actions):
+        if not args.publish or interface.phase != Phase.READ_ONLY:
+            interface.preflight(actions)
+
+    return RTCActionBroker(policy, config, chunk_validator=validate_chunk_for_phase if args.strict_guards else None)
 
 
 def run_policy(args, interface, client):
@@ -329,6 +405,7 @@ def run_policy(args, interface, client):
 
 
 def _play(args, session, client):
+    advanced = args.advanced
     interface = session.interface
     session.transport = client
     rollout = session.rollout
@@ -340,18 +417,20 @@ def _play(args, session, client):
         rtc=args.rtc,
         control_frequency=args.control_frequency,
         chassis=args.enable_chassis,
-        strict=args.strict_contract,
+        strict=advanced.strict_contract,
     )
     recorder = None
-    if args.perf_trace:
+    if advanced.perf_trace:
         recorder = PerfRecorder(
-            args.perf_trace,
+            advanced.perf_trace,
             metadata={
                 **{key: getattr(args, key) for key in (
                     "address", "remote_host", "remote_port", "publish", "rtc", "control_frequency",
-                    "open_loop_horizon", "chunk_blend_steps", "rtc_blend_steps", "video_decoder",
-                    "video_queue", "max_steps", "prompt",
+                    "open_loop_horizon", "video_decoder", "max_steps", "prompt",
                 )},
+                "chunk_blend_steps": advanced.chunk_blend_steps,
+                "rtc_blend_steps": advanced.rtc_blend_steps,
+                "video_queue": advanced.video_queue,
                 "server_metadata": meta,
             },
         )
@@ -398,10 +477,11 @@ def _play(args, session, client):
             ready = time.monotonic()
             stamp = result["rtc/observed_at"]
             earliest = None if last is None else last + 0.8 * period
-            submitted = interface.submit(result["actions"], stamp, not_before=earliest)
+            record = interface.submit(result["actions"], stamp, not_before=earliest)
             count += 1
+            submitted = record.submit_mono_s
             if rollout is not None:
-                rollout.record_step(count - 1, mode, interface.last_submit_context)
+                rollout.record_step(count - 1, mode, record)
             if recorder is not None:
                 submit_ms = (time.monotonic() - ready) * 1000
                 preflight_ms = result.get("preflight_ms", 0.0)
@@ -446,12 +526,12 @@ def _play(args, session, client):
                     print(f"PerfRecorder writer warning: {writer_err}")
                     return
                 try:
-                    trace_data = load_trace(args.perf_trace)
+                    trace_data = load_trace(advanced.perf_trace)
                     report = compute_report(trace_data)
                     print(format_report(report))
-                    print(f"Perf trace saved to: {args.perf_trace}")
-                    if args.perf_plot:
-                        out_png = plot_trace(trace_data, report, args.perf_plot)
+                    print(f"Perf trace saved to: {advanced.perf_trace}")
+                    if advanced.perf_plot:
+                        out_png = plot_trace(trace_data, report, advanced.perf_plot)
                         print(f"Perf plot saved to: {out_png}")
                 except Exception as exc:
                     print(f"PerfRecorder summary error: {exc}")
@@ -460,40 +540,41 @@ def _play(args, session, client):
 
 
 def main(args):
-    if args.observe_only and (args.publish or args.rtc or args.hold_only):
+    advanced = args.advanced
+    if args.observe_only and (args.publish or args.rtc or advanced.hold_only):
         raise ValueError("--observe-only requires read-only mode")
-    if args.hold_only and (not args.publish or args.rtc):
-        raise ValueError("--hold-only requires --publish")
-    if args.max_steps < 0 or args.open_loop_horizon < 1 or args.chunk_blend_steps < 0:
+    if advanced.hold_only and (not args.publish or args.rtc):
+        raise ValueError("--advanced.hold-only requires --publish")
+    if args.max_steps < 0 or args.open_loop_horizon < 1 or advanced.chunk_blend_steps < 0:
         raise ValueError("Invalid playback parameters")
     args.validate()
     if args.rollout_video_codec != "auto":
-        from examples.teleavatar_v2_sdk.lib.rollout_recorder import CODECS
+        from examples.teleavatar_v2_sdk.lib.rollout_schema import CODECS
 
         if args.rollout_video_codec not in CODECS:
             raise ValueError("Invalid --rollout-video-codec")
     if args.record_rollout:
-        if args.observe_only or args.hold_only:
+        if args.observe_only or advanced.hold_only:
             raise ValueError("--record-rollout requires policy playback")
         if round(args.control_frequency) != args.control_frequency:
             raise ValueError("--record-rollout requires an integer control frequency")
     if not (
         0 < args.remote_port < 65536
-        and all(0 < x < math.inf for x in (args.ws_connect_timeout, args.ws_request_timeout, args.rtc_max_wait_s))
+        and all(0 < x < math.inf for x in (advanced.ws_connect_timeout, args.ws_request_timeout, advanced.rtc_max_wait_s))
     ):
         raise ValueError("Invalid network port or timeout")
     if (
-        min(args.rtc_warmup_steps, args.rtc_calibration_steps, args.rtc_blend_steps) < 0
-        or (args.rtc_inference_delay is not None and args.rtc_inference_delay < 0)
-        or (args.rtc_execution_horizon is not None and args.rtc_execution_horizon < 1)
-        or (args.rtc and not args.rtc_calibration_steps and args.rtc_inference_delay is None)
+        min(advanced.rtc_warmup_steps, advanced.rtc_calibration_steps, advanced.rtc_blend_steps) < 0
+        or (advanced.rtc_inference_delay is not None and advanced.rtc_inference_delay < 0)
+        or (advanced.rtc_execution_horizon is not None and advanced.rtc_execution_horizon < 1)
+        or (args.rtc and not advanced.rtc_calibration_steps and advanced.rtc_inference_delay is None)
     ):
         raise ValueError("Invalid RTC timing parameters")
-    interface = TeleavatarV2JointSDKInterface(args)
+    interface = TeleavatarV2JointSDKInterface(args.to_sdk_config())
     with DeploymentSession(interface) as session, contextlib.suppress(KeyboardInterrupt):
         session.arm_rollout(args)
-        if args.packet_trace:
-            interface.video.trace_path = args.packet_trace
+        if advanced.packet_trace:
+            interface.video.trace_path = advanced.packet_trace
         interface.connect()
         LOGGER.info("Connected to robot %s", args.address)
         if not args.observe_only:
@@ -501,7 +582,7 @@ def main(args):
             LOGGER.info("Sensors ready (seq=%s)", state["seq"])
             if args.publish and state["authority_active"] != 1:
                 LOGGER.warning("Control authority is not active on robot (still held by VR?); commands may be ignored")
-        if args.hold_only:
+        if advanced.hold_only:
             interface.enable_output()
             end = time.monotonic() + 0.25
             while time.monotonic() < end:
@@ -520,7 +601,7 @@ def main(args):
             client = WebsocketClientPolicy(
                 host=args.remote_host,
                 port=args.remote_port,
-                connect_timeout=args.ws_connect_timeout,
+                connect_timeout=advanced.ws_connect_timeout,
                 request_timeout=args.ws_request_timeout,
             )
             _play(args, session, client)
@@ -528,6 +609,13 @@ def main(args):
 
 if __name__ == "__main__":
     import tyro
+
+    if "--help-advanced" in sys.argv[1:]:
+        tyro.cli(Args, args=["--help"])
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        tyro.cli(
+            _DailyArgs, args=["--help"], description="Deploy a joint policy. See --help-advanced for --advanced.* options."
+        )
 
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S")
     logging.getLogger("openpi_client.rtc").setLevel(logging.WARNING)

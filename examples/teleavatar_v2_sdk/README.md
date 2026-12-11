@@ -78,6 +78,8 @@ TeleAvatar V2 (SDK :4433)
 
 ## 🚀 Deployment Steps
 
+`main.py --help` lists the daily connection, playback and recording flags. Use `main.py --help-advanced` for the full list. Advanced flags take a dotted prefix, for example `--advanced.sensor-timeout 3`, `--advanced.rtc-inference-delay 2` or `--advanced.perf-trace trace.jsonl`.
+
 > **Tip**: Before moving the robot, you can verify connectivity, joint feedback, and camera crops read-only with `uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/main.py --observe-only --address <ROBOT_IP> --pki-dir <PKI_DIR> --max-steps 45 --screenshot-dir /tmp/teleavatar-eyes`.
 
 ### 1. Zero the Robot (Client)
@@ -90,7 +92,9 @@ uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/ze
     --max-joint-vel 0.4 --duration 5.0 --publish
 ```
 
-> Wait for `zero_sdk.py` to finish before starting `main.py`. `--duration` is a minimum floor; if the arms start far from home and auto-extension exceeds `--total-timeout` (default `25.0` s), increase `--total-timeout` or `--max-joint-vel`.
+`--duration` sets the minimum travel time. If the velocity-limited trajectory exceeds `--total-timeout` (default 25 s), increase the timeout or adjust `--max-joint-vel`. Wait for homing to finish before starting playback.
+
+`zero_sdk.py --help` covers joint feedback, home targets and session settings. Set its homing rate with `--advanced.control-frequency`.
 
 ### 2. Start the Policy Server (Server)
 
@@ -141,7 +145,7 @@ Press `Ctrl+C` at any time for a clean zero-velocity hold and safe release.
 | `--takeoff-ramp-vel` | `1.0` | Max joint speed in rad/s during smooth takeoff ramp |
 | `--max-joint-vel` | `7.0` | Per-joint velocity cap in rad/s |
 | `--max-step-rad` | `0.15` | Per-tick step cap in rad |
-| `--strict-guards` | `False` | Use legacy fail-fast checks. By default, joint and chassis commands are clipped and excess receive skew between fresh samples is logged. |
+| `--strict-guards` | `False` | Preflight the full chunk and fail on guard violations. The default shapes each submitted action against fresh feedback and the previous command. |
 | `--ws-request-timeout` | `120.0` | Policy server WebSocket request timeout in seconds |
 | `--enable-chassis` | `False` | Enable 19D simultaneous arm + gripper + chassis control |
 | `--chassis-limits` | `0.1 0.1 0.2` | Max chassis speeds `[right (m/s), forward (m/s), ccw (rad/s)]` |
@@ -173,7 +177,7 @@ By default (`--resize-images`), crops are letterboxed to 224×224 on the client 
 
 ## 🎥 Rollout Recording
 
-Add `--record-rollout <DATASET_DIR>` to any `main.py` run to record directly into a LeRobot v2.1 dataset (each run appends an episode using `--prompt` as the task label; pass `--no-rollout-keep-raw` to delete raw spools after export):
+Add `--record-rollout <DATASET_DIR>` to policy playback to append a LeRobot v2.1 episode. Recording starts after takeoff and uses `--prompt` as the task label.
 
 ```bash
 uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/main.py \
@@ -183,12 +187,16 @@ uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/ma
     --record-rollout ./rollouts --rollout-video-codec auto
 ```
 
-If an export is interrupted before finishing, recover and finalize from the raw spool directory:
+Each capture writes to its own `raw/run_<12-character-id>`. After disconnect, export assigns the next episode index and renames the spool to `raw/episode_<index>`. Use `--no-rollout-keep-raw` to delete the spool after a successful export.
+
+You can start another capture while an interrupted run awaits export. To recover its completed steps offline, pass that run’s directory to `finalize`. For example, replace `run_0123456789ab` with the directory from your capture.
 
 ```bash
 uv run --project examples/teleavatar_v2_sdk python -m examples.teleavatar_v2_sdk.lib.rollout_recorder finalize \
-    ./rollouts ./rollouts/raw/episode_000000 --rollout-video-codec auto --video-decoder auto
+    ./rollouts ./rollouts/raw/run_0123456789ab --rollout-video-codec auto --video-decoder auto
 ```
+
+For unfinished captures from older versions already named `raw/episode_<index>`, use that directory with the same command before appending another episode.
 
 ## 🔧 Troubleshooting
 

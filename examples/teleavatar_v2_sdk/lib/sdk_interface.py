@@ -8,11 +8,11 @@ from typing import Literal
 
 import numpy as np
 
-from .contract import validate_chunk
 from .gripper import gripper_effort_to_trigger
 from .joint_safety import JointGuard
 from .joint_safety import JointLimits
 from .joint_safety import joints
+from .rollout_spool import StepRecord
 from .sdk_loader import load_sdk
 from .sdk_video_interface import SDKH265VideoInterface
 
@@ -121,6 +121,8 @@ class JointSDKConfig(SDKConnectionConfig):
     strict_manifest: bool = False
     strict_contract: bool = False
     strict_guards: bool = False
+    observe_only: bool = False
+    joint_only: bool = False
 
     def validate(self):
         self._validate_session(self.action_lease)
@@ -612,10 +614,8 @@ class SDKInterface:
 class TeleavatarV2JointSDKInterface(SDKInterface):
     def __init__(self, config, *, robot=None, video=None, clock=time.monotonic, joint_only=False):
         config.validate()
+        joint_only = joint_only or config.joint_only
         self.joint_only = joint_only
-        self.capture_submit = False
-        self.accepted_submits = 0
-        self.last_submit_context = None
         self._last_chassis_warn = -np.inf
         limits = JointLimits.load(config.soft_margin)
         self.guard = JointGuard(
@@ -703,14 +703,14 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
 
     def preflight(self, actions):
         try:
-            return self._preflight(actions)
+            measured, _, _ = self.measured()
+            return self._shape_actions(actions, measured)
         except BaseException:
             if self.config.publish:
                 self.disable_output()
             raise
 
-    def _preflight(self, actions):
-        measured, _, _ = self.measured()
+    def _shape_actions(self, actions, measured):
         previous = self.previous(measured)
         if (
             self.config.takeoff_max_vel is not None
@@ -747,22 +747,14 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
                 self._last_chassis_warn = now
                 LOGGER.warning("Chassis velocity clipped to %s", limits)
 
-    def submit(self, action, observed_at, *, not_before=None):
+    def submit(self, action, observed_at, *, not_before=None) -> StepRecord:
         try:
-            row = validate_chunk(np.asarray(action)[None, :], chassis=self.config.enable_chassis)
+            row = np.asarray(action)[None, :]
             s, state, _, health, frame = self._sensors()
             measured = self._measured_joints(s, state)
-            row = self.guard.preflight(
-                row,
-                measured=measured,
-                previous=self.previous(measured),
-                dt=1 / self.config.control_frequency,
-                chassis=self.config.enable_chassis,
-                takeoff=self.first_action is None,
-            )
-            self._limit_chassis(row)
+            row = self._shape_actions(row, measured)
             q = joints(row[0])
-            grip = [gripper_effort_to_trigger(row[0, i]) for i in (7, 15)]
+            grip = (gripper_effort_to_trigger(row[0, 7]), gripper_effort_to_trigger(row[0, 15]))
             if self.config.publish and self.phase not in (Phase.HOLDING, Phase.CONTROLLING):
                 raise RuntimeError("Policy output outside confirmed hold")
             if not_before is not None:
@@ -781,25 +773,14 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
                 }
             if not self.config.publish:
                 self.dry_last = q.copy()
-                if self.capture_submit:
-                    self.accepted_submits += 1
             else:
                 self.robot.submit(
                     self.generation, q, grip, remaining, now, row[0, 16:] if self.config.enable_chassis else None
                 )
-                if self.capture_submit:
-                    self.accepted_submits += 1
                 self.phase = Phase.CONTROLLING
-            if self.capture_submit:
-                self.last_submit_context = {
-                    "action": row[0],
-                    "grip_trigger": grip,
-                    "state": s,
-                    "video": frame,
-                    "submit_mono_s": now,
-                    "obs_mono_s": observed_at,
-                }
-            return now
+            accepted = row[0]
+            accepted.setflags(write=False)
+            return StepRecord(now, observed_at, accepted, grip, s, frame)
         except BaseException:
             self.disable_output()
             raise
