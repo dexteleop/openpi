@@ -41,8 +41,8 @@ class SDKConfig(SDKConnectionConfig):
     takeoff_angle: float = 1.0
     measured_workspace_tolerance: float = 0.05
     include_gripper_state: bool = False
-    sensor_timeout: float = 1.0
-    max_sensor_skew: float = 0.2
+    sensor_timeout: float = 2.0
+    max_sensor_skew: float = 0.3
     max_source_skew: float | None = None
     initial_data_timeout: float = 30.0
     initial_action_timeout: float = 30.0

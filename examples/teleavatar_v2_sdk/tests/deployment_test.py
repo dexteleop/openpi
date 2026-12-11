@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import av
 import numpy as np
@@ -29,6 +30,7 @@ from examples.teleavatar_v2_sdk.lib.gripper import gripper_trigger_to_effort
 from examples.teleavatar_v2_sdk.lib.joint_safety import JointGuard
 from examples.teleavatar_v2_sdk.lib.joint_safety import JointLimits
 from examples.teleavatar_v2_sdk.lib.joint_safety import joints
+from examples.teleavatar_v2_sdk.lib.sdk_interface import JointSDKConfig
 from examples.teleavatar_v2_sdk.lib.sdk_interface import Phase
 from examples.teleavatar_v2_sdk.lib.sdk_interface import TeleavatarV2JointSDKInterface
 from examples.teleavatar_v2_sdk.lib.sdk_video_interface import EYES
@@ -94,6 +96,21 @@ def test_native_fakeops_and_vendor_contracts(tmp_path):
 
 def process_native(binary, cwd, *args):
     return subprocess.run([binary, *args], cwd=cwd, capture_output=True, text=True, check=True, timeout=60).stdout
+
+
+@pytest.mark.parametrize("operation", ["refresh_health", "submit"])
+def test_native_latch_cause_survives_multiple_readers(operation):
+    client = sdk_loader.load_sdk().TaliteClient()
+    try:
+        with pytest.raises(RuntimeError, match="Expired or revoked motion generation") as error:
+            if operation == "refresh_health":
+                client.refresh_health(0.1, (0, 0), time.monotonic())
+            else:
+                client.submit(0, BASE, [0.0, 0.0], 0.1, time.monotonic())
+        assert client.events() == [str(error.value)]
+        assert client.events() == [str(error.value)]
+    finally:
+        client.close()
 
 
 def test_real_readonly_and_pki_failure(tmp_path):
@@ -210,6 +227,7 @@ def test_contract_unknown_dry_run_and_chassis():
 def test_guard(axis, delta, msg):
     guard = JointGuard(
         JointLimits.load(margin=0.01),
+        strict_guards=True,
         max_joint_vel_rad_s=2.0,
         max_step_rad=0.05,
         max_takeoff_dev_rad=0.15,
@@ -225,7 +243,7 @@ def test_guard(axis, delta, msg):
 
 def test_guard_clips_mild_boundary_overshoot_and_rejects_runaway():
     limits = JointLimits.load(margin=0.0)
-    guard = JointGuard(limits)
+    guard = JointGuard(limits, strict_guards=True)
     near_edge = BASE.copy()
     near_edge[0] = limits.upper[0] - 0.01
     mild = ACTION.copy()
@@ -236,6 +254,60 @@ def test_guard_clips_mild_boundary_overshoot_and_rejects_runaway():
     wild[0] = limits.upper[0] + 0.08
     with pytest.raises(ValueError, match="Hard"):
         guard.preflight(wild[None], measured=near_edge, previous=near_edge, dt=1 / 45)
+
+
+def test_soft_joint_limits_warn_and_keep_input_checks(caplog, monkeypatch):
+    limits = JointLimits.load(margin=0.01)
+    guard = JointGuard(limits)
+    chunk = np.tile(ACTION, (2, 1))
+    chunk[0, 0] = limits.upper[0] + 0.08
+    chunk[1, 9] = limits.lower[8] - 0.13
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    for now in (0.0, 1.99, 2.0):
+        result = guard.sanitize_chunk(chunk)
+        assert result[0, 0] == limits.upper[0] - limits.margin
+        assert result[1, 9] == limits.lower[8] + limits.margin
+    assert len(caplog.records) == 2
+    assert all("r_joint2" in msg and "0.1400 rad" in msg for msg in caplog.messages)
+    with pytest.raises(ValueError, match="Hard joint limit"):
+        JointGuard(limits, clip_to_limits=False).preflight(chunk, measured=BASE, previous=BASE, dt=0.01)
+    with pytest.raises(ValueError, match="Expected"):
+        guard.sanitize_chunk(chunk[:, :-1])
+    for bad in (np.nan, np.inf):
+        chunk[0, 0] = bad
+        with pytest.raises(ValueError, match="Nonfinite"):
+            guard.sanitize_chunk(chunk)
+
+
+def test_soft_joint_slew_obeys_native_bounds(caplog):
+    guard = JointGuard(JointLimits.load(), max_joint_vel_rad_s=20.0, max_step_rad=0.17)
+    chunk = np.tile(ACTION, (3, 1))
+    chunk[:, [0, 10]] += np.array([[0.35], [-0.4], [0.49]])
+    chunk[:, 7] = [0.8, -0.6, 1.3]
+    kwargs = {"measured": BASE, "previous": BASE, "dt": 0.01}
+    result = guard.preflight(chunk, **kwargs)
+    np.testing.assert_array_equal(guard.preflight(chunk, **kwargs), result)
+    assert len(caplog.records) == 1
+    assert "l_joint1, requested delta=" in caplog.text
+    assert "limit=0.1500" in caplog.text
+    q = joints(result)
+    delta = np.abs(np.diff(np.vstack((BASE, q)), axis=0))
+    assert np.all(delta <= guard.max_step_rad)
+    assert np.all(delta <= np.minimum(guard.limits.velocity, guard.max_joint_vel_rad_s) * kwargs["dt"])
+    np.testing.assert_allclose(q[0, [0, 9]] - BASE[[0, 9]], [0.15, 0.17])
+    np.testing.assert_allclose(q[1, [0, 9]] - q[0, [0, 9]], [-0.15, -0.17])
+    np.testing.assert_array_equal(result[:, [7, 15]], chunk[:, [7, 15]])
+    guard.strict_guards = True
+    np.testing.assert_array_equal(guard.preflight(result, **kwargs), result)
+
+
+def test_disjoint_step_and_feedback_limits_cannot_be_submitted():
+    guard = JointGuard(JointLimits.load(), max_command_dev_rad=0.10, max_step_rad=0.02)
+    previous = BASE.copy()
+    previous[0] += 0.14
+    with pytest.raises(ValueError, match="step, position and feedback limits for l_joint1"):
+        guard.preflight(ACTION[None], measured=BASE, previous=previous, dt=1 / 45, takeoff=False)
 
 
 class FakeRobot:
@@ -383,6 +455,9 @@ class FakeVideo:
         self.epoch = 3
         self.source = 1000
         self.generation = 0
+        # Both Joint and EE fakes supply an immediately available metadata snapshot.
+        snapshot = self.metadata
+        self.metadata = lambda *, gop_wait_s=0.0: snapshot()
 
     def start(self):
         pass
@@ -390,7 +465,7 @@ class FakeVideo:
     def stop(self):
         pass
 
-    def metadata(self):
+    def metadata(self, *, gop_wait_s=0.0):
         return {
             "stream_generation": self.generation,
             "decode_generation": self.generation,
@@ -399,7 +474,7 @@ class FakeVideo:
             "timestamp_us": self.source,
         }
 
-    def images(self):
+    def images(self, *, gop_wait_s=0.0):
         return dict.fromkeys(contract.CAMERAS, np.zeros((2, 3, 3), np.uint8)), self.metadata()
 
 
@@ -408,6 +483,54 @@ def rig(args=None, clock=time.monotonic, *, joint_only=False):
     interface = TeleavatarV2JointSDKInterface(args or main.Args(), robot=r, video=v, clock=clock, joint_only=joint_only)
     interface.connect()
     return interface, r, v
+
+
+@pytest.mark.parametrize(("command_cap", "tracking_cap"), [(0.45, 0.50), (0.50, 0.45)])
+def test_soft_runtime_jump_obeys_native_feedback_bounds(command_cap, tracking_cap, caplog):
+    args = main.Args(publish=True, max_command_dev_rad=command_cap, max_tracking_error_rad=tracking_cap)
+    interface, robot, _ = rig(args)
+    target = ACTION.copy()
+    target[1] -= 0.9
+    try:
+        interface.enable_output()
+        interface.submit(ACTION, time.monotonic())
+        robot.follow = False
+        robot.last[1] = BASE[1] - 0.40
+        previous = robot.last.copy()
+        result = interface.preflight(target[None])
+        interface.submit(target, time.monotonic())
+        q = robot.writes[-1][0]
+        np.testing.assert_array_equal(q, joints(result[0]))
+        assert np.all(np.abs(q - previous) <= args.max_step_rad)
+        assert np.all(np.abs(q - BASE) <= min(command_cap, tracking_cap))
+        assert BASE[1] - q[1] == pytest.approx(0.45)
+        assert sum("l_joint2, requested delta=0.9000 rad, limit=0.4500 rad" in msg for msg in caplog.messages) == 1
+        robot.last[1] = BASE[1] - tracking_cap - 0.01
+        with pytest.raises(ValueError, match="Measured tracking deviation"):
+            interface.preflight(target[None])
+        assert robot.halted
+    finally:
+        interface.close()
+
+
+def test_soft_sensor_skew_warns_while_both_samples_are_fresh(caplog):
+    now = 100.0
+    interface, robot, video = rig(clock=lambda: now)
+    video.age = 0.5
+    try:
+        for now in (100.0, 101.99, 102.0):
+            obs = interface.get_policy_observation("")
+            assert obs["_ee_observed_at"] == now - video.age
+        assert len(caplog.records) == 2
+        assert all("500.0 ms exceeds 300.0 ms" in msg for msg in caplog.messages)
+        video.age = 2.5
+        with pytest.raises(RuntimeError, match="Sensor age"):
+            interface.get_policy_observation("")
+        video.age, robot.age = 0.0, 2.5
+        with pytest.raises(RuntimeError, match="Stale joint state"):
+            interface.get_policy_observation("")
+    finally:
+        interface.close()
 
 
 def test_wire_observation_repeat_sequence_and_expiry():
@@ -431,10 +554,82 @@ def test_wire_observation_repeat_sequence_and_expiry():
         *("observation/images/" + x for x in contract.CAMERAS),
     }
     v.age = 0.0
-    t[0] += 1.1
+    t[0] += 2.1
     with pytest.raises(RuntimeError, match="Stale joint state"):
         i.get_policy_observation("")
     assert not i.close()["commands_attempted"]
+
+
+def test_partial_joint_feedback_uses_each_arms_values_and_age():
+    now = 100.0
+    interface, robot, _ = rig(main.Args(sensor_timeout=1), clock=lambda: now)
+    mask = 128
+
+    def partial(s):
+        s["fresh_mask"] = mask
+        for side, arm in enumerate(s["arm"]):
+            if not mask & (64 << side):
+                for field in ("position", "velocity", "effort"):
+                    arm["joint"][field].fill(np.nan)
+
+    robot.state_edit = partial
+    try:
+        with pytest.raises(RuntimeError, match="Stale joint state"):
+            interface.measured()
+        now, mask = 100.25, 64
+        robot.last += 0.0123456789
+        expected = np.r_[robot.last[:7], BASE[7:]]
+        q, _, stamp = interface.measured()
+        np.testing.assert_array_equal(q, expected)
+        assert stamp == 100.0
+        now, mask = 100.5, 128
+        interface.measured()
+        now, mask = 101.25, 3
+        obs = interface.get_policy_observation("")
+        assert obs["_ee_observed_at"] == 100.25
+        wire = obs["observation/state"]
+        np.testing.assert_array_equal(joints(wire), robot.last.astype(np.float32))
+        np.testing.assert_array_equal(wire[16:23], 2.0)
+        np.testing.assert_array_equal(wire[40:47], 5.0)
+        now, mask = 101.26, 128
+        with pytest.raises(RuntimeError, match=r"Stale joint state.*age=1\.010s"):
+            interface.measured()
+    finally:
+        interface.close()
+
+
+def test_cached_joints_still_check_current_reject_and_tracking():
+    interface, robot, _ = rig(joint_only=True)
+    try:
+        interface.measured()
+
+        def edit(s):
+            s["fresh_mask"] = 64 | 512
+            s["arm"][1].update(last_reject=reject, tracking_error=1.0)
+
+        robot.state_edit = edit
+        for reject, reason in ((7, "Arm 1 reject=7"), (0, "Reported tracking error")):
+            with pytest.raises(RuntimeError, match=reason):
+                interface.measured()
+    finally:
+        interface.close()
+
+
+def test_probe_clears_joint_cache_on_epoch_change():
+    interface, robot, video = rig(main.Args(observe_only=True))
+    robot.video_stats = robot.link_stats = video.diagnostics = dict
+    metadata = video.metadata
+    video.metadata = lambda **kw: {**metadata(**kw), "decoded_mono_s": interface.clock()}
+    try:
+        interface.measured()
+        robot.info["session_epoch"] = video.epoch = 4
+        robot.state_edit = lambda s: s.update(session_epoch=4, fresh_mask=128)
+        report = interface.probe()
+        assert any("Stale joint state" in error for error in report["health_errors"])
+        robot.state_edit = lambda s: s.update(session_epoch=4, fresh_mask=64)
+        interface.measured()
+    finally:
+        interface.close()
 
 
 @pytest.mark.parametrize(
@@ -453,22 +648,22 @@ def test_wire_observation_repeat_sequence_and_expiry():
         ("reject", "reject="),
         ("tracking", "tracking"),
         ("nan", "feedback"),
-        ("dof", "DOF"),
-        ("fresh", "freshness"),
+        ("dof", "Stale joint state"),
+        ("fresh", "Stale joint state"),
         ("mask", "Stale"),
         ("fault", "dual-arm"),
         ("machine", "dual-arm"),
     ],
 )
 def test_faults_before_admission(failure, msg):
-    cfg = main.Args(publish=True, max_source_skew=0.01)
+    cfg = main.Args(publish=True, max_source_skew=0.01, strict_guards=failure == "skew")
     i, r, v = rig(cfg)
     if failure == "video_stale":
-        v.age = 2.0
+        v.age = 2.5
     if failure == "state_stale":
-        r.age = 2.0
+        r.age = 2.5
     if failure == "skew":
-        v.age = 0.3
+        v.age = 0.5
     if failure == "source":
         v.source = 20000
     if failure == "video_epoch":
@@ -514,7 +709,7 @@ def test_hold_supervision_after_camera_loss():
     i, r, v = rig(main.Args(publish=True))
     i.enable_output()
     assert i.phase == Phase.HOLDING
-    v.age = 2.0
+    v.age = 2.5
     end = time.monotonic() + 0.5
     while not r.halted and time.monotonic() < end:
         time.sleep(0.005)
@@ -563,6 +758,7 @@ def test_playback_end_to_end(*, rtc, publish):
         publish=publish,
         rtc=rtc,
         max_steps=9,
+        smooth_takeoff=False,
         rtc_execution_horizon=3,
         rtc_inference_delay=1,
         rtc_warmup_steps=1,
@@ -576,7 +772,7 @@ def test_playback_end_to_end(*, rtc, publish):
 
     def validate(chunk):
         preflights.append(chunk.copy())
-        original(chunk)
+        return original(chunk)
 
     i.preflight = validate
     main.run_policy(args, i, p)
@@ -602,6 +798,8 @@ def test_playback_end_to_end(*, rtc, publish):
 def test_playback_fault_cleanup(fault):
     args = main.Args(
         publish=True,
+        strict_guards=fault == "tail",
+        smooth_takeoff=False,
         max_steps=1,
         rtc=fault in ("prefix", "trained_delay"),
         rtc_inference_delay=1,
@@ -618,7 +816,7 @@ def test_playback_fault_cleanup(fault):
     if fault == "stale":
         p.delay = 0.08
     if fault == "trained_delay":
-        p.get_server_metadata = lambda: {**metadata(args), "rtc_mode": "TRAINED", "rtc_training_max_delay": 1}
+        p.get_server_metadata = lambda *, gop_wait_s=0.0: {**metadata(args), "rtc_mode": "TRAINED", "rtc_training_max_delay": 1}
         p.delay = 0.08
     if fault in ("dimension", "chassis"):
         p.infer = lambda _obs: {"actions": np.zeros((12, 20 if fault == "dimension" else 19))}
@@ -662,6 +860,39 @@ def test_zero_converges_simultaneously_or_times_out():
                 zero_sdk.run(args, i)
         i.close()
         assert r.log[-2:] == ["stop", "close"]
+
+
+@pytest.mark.parametrize("stop_right", [False, True])
+def test_zero_convergence_with_partial_joint_callbacks(stop_right):
+    args = zero_sdk.Args(publish=True, duration=0, total_timeout=1.0)
+    interface, robot, _ = rig(args, joint_only=True)
+    drain = robot.drain_feedback
+    masks = itertools.cycle((128, 64, 3))
+    count = 0
+
+    def partial_batch():
+        nonlocal count
+        gap, batch = drain()
+        for s in batch:
+            mask = next(masks)
+            if stop_right and count >= 6:
+                mask &= ~128
+            s["fresh_mask"] = mask
+            for side, arm in enumerate(s["arm"]):
+                if not mask & (64 << side):
+                    arm["joint"]["position"].fill(np.nan)
+            count += 1
+        return gap, batch
+
+    robot.drain_feedback = partial_batch
+    try:
+        if stop_right:
+            with pytest.raises(TimeoutError, match="converge"):
+                zero_sdk.run(args, interface)
+        else:
+            zero_sdk.run(args, interface)
+    finally:
+        interface.close()
 
 
 def marked_canvas():
@@ -1009,7 +1240,7 @@ def test_repository_rtc_transport_fault_matrix(tmp_path):
 
 
 def test_chassis_capability_limits_and_submission():
-    args = main.Args(publish=True, enable_chassis=True)
+    args = main.Args(publish=True, enable_chassis=True, strict_guards=True)
     i, r, _ = rig(args)
     i.enable_output()
     action = np.r_[ACTION, 0.01, -0.02, 0.03]
@@ -1020,6 +1251,24 @@ def test_chassis_capability_limits_and_submission():
     with pytest.raises(ValueError, match="Chassis velocity"):
         i.submit(action, time.monotonic())
     i.close()
+
+
+def test_soft_chassis_limits_in_preflight_and_submit(caplog):
+    args = main.Args(publish=True, enable_chassis=True)
+    interface, robot, _ = rig(args)
+    action = np.r_[ACTION, -0.4, 0.3, 0.1]
+    try:
+        interface.enable_output()
+        chunk = np.stack((action, action))
+        chunk[1, 16:] *= -1
+        result = interface.preflight(chunk)
+        expected = [-0.1, 0.1, 0.1]
+        np.testing.assert_array_equal(result[:, 16:], [expected, np.negative(expected)])
+        interface.submit(action, time.monotonic())
+        np.testing.assert_array_equal(robot.writes[-1][3], expected)
+        assert sum("Chassis velocity clipped" in msg for msg in caplog.messages) == 1
+    finally:
+        interface.close()
 
 
 def test_recovered_gop_invalidates_pending_policy_chunk():
@@ -1054,13 +1303,25 @@ def test_optional_slow_takeoff():
         i.close()
 
 
+def wire_policies():
+    # These NumPy transforms only use the training imports for their base class and type annotation.
+    with patch.dict(sys.modules, {
+        "openpi.transforms": SimpleNamespace(DataTransformFn=object),
+        "openpi.models.model": SimpleNamespace(ModelType=str),
+    }):
+        from openpi.policies import teleavatar_v2_ee_policy
+        from openpi.policies import teleavatar_v2_policy
+
+        return teleavatar_v2_policy, teleavatar_v2_ee_policy
+
+
 def test_checkpoint_transforms_use_exact_wire_layout(tmp_path):
     code = """
 import sys,numpy as np
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from openpi.policies import teleavatar_v2_policy as policy
-from openpi.models.model import ModelType
+from examples.teleavatar_v2_sdk.tests.deployment_test import wire_policies
+policy, _ = wire_policies()
 assert Path(policy.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())
 from examples.teleavatar_v2_sdk.tests.deployment_test import rig
 from examples.teleavatar_v2_sdk.lib.sdk_loader import load_sdk
@@ -1078,7 +1339,7 @@ raw[:,73:76]=[.01,.02,-.03]
 imgs={'observation/images/'+k:np.zeros((10,12,3),np.uint8) for k in ('head_camera','left_color','right_color')}
 for chassis,delta in ((False,False),(True,True)):
     opts=dict(include_chassis_actions=chassis,use_delta_joint_actions=delta)
-    encoded=policy.TeleavatarInputs(model_type=ModelType.PI05,**opts)({'observation/state':state,**imgs,'action':raw,'prompt':'test'})
+    encoded=policy.TeleavatarInputs(model_type="pi05",**opts)({'observation/state':state,**imgs,'action':raw,'prompt':'test'})
     result=policy.TeleavatarOutputs(**opts)(encoded)['actions']
     expected=np.column_stack((raw[:,:7],raw[:,39],raw[:,8:15],raw[:,47]))
     if chassis:expected=np.column_stack((expected,raw[:,73:76]))
@@ -1097,7 +1358,7 @@ def test_observe_only_screenshots_without_policy(tmp_path, monkeypatch):
     interface, robot, video = rig(args)
     robot.video_stats = robot.link_stats = video.diagnostics = dict
     read = video.metadata
-    video.metadata = lambda: {**read(), "decoded_mono_s": time.monotonic()}
+    video.metadata = lambda *, gop_wait_s=0.0: {**read(), "decoded_mono_s": time.monotonic()}
     monkeypatch.setattr(main, "TeleavatarV2JointSDKInterface", lambda _: interface)
     monkeypatch.setattr(main, "run_policy", lambda *_: pytest.fail("observe-only called policy"))
     main.main(args)
@@ -1125,7 +1386,7 @@ def test_close_retries_after_decoder_timeout():
 def test_home_requires_only_dual_arm_feedback():
     args = zero_sdk.Args()
     i, r, v = rig(args, joint_only=True)
-    v.metadata = lambda: pytest.fail("Home requested a camera")
+    v.metadata = lambda *, gop_wait_s=0.0: pytest.fail("Home requested a camera")
     i.wait_for_initial_data()
     zero_sdk.run(args, i)
     assert not r.writes
@@ -1257,12 +1518,13 @@ def test_decoder_preserves_application_exception(backend_name):
 
 
 @pytest.mark.parametrize("rtc", [False, True])
-def test_late_wake_and_inference_cadence(monkeypatch, *, rtc):
+def test_late_wake_and_inference_cadence(monkeypatch, caplog, *, rtc):
     from openpi_client import rtc as broker_module
 
     from examples.teleavatar_v2_sdk.lib import sdk_interface
 
-    args = main.Args(rtc=rtc, max_steps=45, open_loop_horizon=3)
+    caplog.set_level("INFO", logger=main.__name__)
+    args = main.Args(rtc=rtc, max_steps=100, open_loop_horizon=3)
     period = 1 / args.control_frequency
     submitted = []
 
@@ -1317,6 +1579,7 @@ def test_late_wake_and_inference_cadence(monkeypatch, *, rtc):
 
     monkeypatch.setattr(broker_module, "RTCActionBroker", Broker)
     main.run_policy(args, interface, policy)
+    assert sum("Hz | RTT" in msg for msg in caplog.messages) == 1
     intervals = np.diff(submitted) / period
     assert intervals.min() >= 0.8 - 1e-9
     assert intervals.max() > 2.5
@@ -1424,12 +1687,12 @@ def test_probe_with_unhealthy_inputs(health, monkeypatch, capsys):
         r.info["flags"] = 1
     else:
 
-        def no_image():
+        def no_image(*, gop_wait_s=0.0):
             raise RuntimeError(health)
 
         v.images = no_image
     original = v.metadata
-    v.metadata = lambda: {**original(), "decoded_mono_s": time.monotonic()}
+    v.metadata = lambda *, gop_wait_s=0.0: {**original(), "decoded_mono_s": time.monotonic()}
     i.wait_for_initial_data = lambda: pytest.fail("Probe required deployment health")
     monkeypatch.setattr(main, "TeleavatarV2JointSDKInterface", lambda _: i)
     main.main(args)
@@ -1535,12 +1798,12 @@ def test_rtc_warmup_is_discarded_before_hold():
     main.run_policy(args, interface, policy)
     assert robot.log.index("reset") < robot.log.index("admit")
     assert [phase for phase, _ in calls[:-1]] == [Phase.READ_ONLY] * 4
-    assert calls[-1] == (Phase.HOLDING, 0)
-    assert robot.writes[0][0][0] == pytest.approx(BASE[0] + 0.005)
+    assert calls[-1] == (Phase.CONTROLLING, 0)
+    assert [w[0][0] for w in robot.writes] == pytest.approx([BASE[0] + 0.004, BASE[0] + 0.005])
 
 
 def test_takeoff_step_and_command_to_feedback_limits():
-    guard = JointGuard(JointLimits.load(), max_takeoff_dev_rad=0.005, max_command_dev_rad=0.015)
+    guard = JointGuard(JointLimits.load(), max_takeoff_dev_rad=0.005, max_command_dev_rad=0.015, strict_guards=True)
     row = ACTION.copy()
     row[0] += 0.01
     with pytest.raises(ValueError, match="Takeoff"):
@@ -1567,10 +1830,13 @@ def test_ergonomic_defaults_layout_autolock_fsm_and_boundary_home():
             main.Args(allowed_fsm=(bad,)).validate()
     # zero_sdk allows starting from a joint resting slightly past limit (within measured_limit_tolerance).
     limits = JointLimits.load(margin=0.0)
-    guard = JointGuard(limits)
+    args = zero_sdk.Args()
+    assert args.measured_limit_tolerance == 0.2
+    assert JointSDKConfig().measured_limit_tolerance == 0.02
+    guard = JointGuard(limits, measured_limit_tolerance=args.measured_limit_tolerance)
     edge_start = BASE.copy()
-    edge_start[0] = limits.upper[0] + 0.015
-    actions, _, _ = zero_sdk.home_path(edge_start, BASE, zero_sdk.Args(), guard)
+    edge_start[0] = limits.upper[0] + 0.15
+    actions, _, _ = zero_sdk.home_path(edge_start, BASE, args, guard)
     assert len(actions) >= 1
     assert actions[0, 0] <= limits.upper[0]
 
@@ -1582,7 +1848,7 @@ def test_rtc_image_conversion_does_not_block_control_loop():
     release = threading.Event()
     orig_images = v.images
 
-    def slow_images():
+    def slow_images(*, gop_wait_s=0.0):
         entered.set()
         release.wait(1.0)
         return orig_images()
@@ -1679,3 +1945,484 @@ def test_perf_recorder_open_loop_rtc_and_analyzer(tmp_path):
         assert "控制循环时延" in text
         csvs = perf_recorder.export_csv(trace, csv_dir)
         assert len(csvs) >= 3
+
+
+@pytest.mark.parametrize("rtc", [False, True])
+def test_smooth_takeoff_ramps_and_rejects_excessive_or_disabled(*, rtc, monkeypatch):
+    monkeypatch.setattr(main, "wait_tick", lambda _deadline: time.monotonic())
+    # 1. takeoff_dev = 0.80 rad succeeds via smooth takeoff ramp at 1.0 rad/s.
+    args = main.Args(
+        publish=True,
+        rtc=rtc,
+        smooth_takeoff=True,
+        takeoff_ramp_vel=1.0,
+        enable_chassis=True,
+        max_steps=3,
+        open_loop_horizon=3,
+        rtc_warmup_steps=1,
+        rtc_calibration_steps=1,
+        rtc_inference_delay=1,
+        rtc_execution_horizon=3,
+    )
+    i, r, _ = rig(args)
+    target_action = np.r_[ACTION, 0.05, 0.05, 0.05]
+    target_action[0] += 0.80
+    target_action[7] = 1.0
+    target_action[15] = -0.8
+    p = Policy(args, i, r)
+    p.infer = lambda obs: {
+        "actions": np.tile(target_action, (12, 1)),
+        "rtc/chunk_id": len(p.queries) + 1,
+        "rtc/action_horizon": 12,
+    }
+    main.run_policy(args, i, p)
+    i.close()
+    # Ramp waypoints precede the three live steps.
+    expected_step_cap = min(args.max_step_rad, 1.0 / args.control_frequency) * 0.95
+    expected_n = int(np.ceil(0.80 / expected_step_cap))
+    assert expected_n > 1
+    assert len(r.writes) == expected_n + 3
+    # Every ramp step obeys velocity cap and keeps chassis zeroed.
+    ramp_q = np.array([w[0][0] for w in r.writes[:expected_n]])
+    diffs = np.diff(np.r_[BASE[0], ramp_q])
+    assert np.all(diffs > 0)
+    assert np.all(diffs <= 1.0 / args.control_frequency + 1e-9)
+    np.testing.assert_allclose(ramp_q[-1], BASE[0] + 0.80, atol=1e-9)
+    for step, (_, triggers, _, chassis) in enumerate(r.writes[:expected_n], 1):
+        alpha = step / expected_n
+        assert triggers == pytest.approx([gripper_effort_to_trigger(alpha), gripper_effort_to_trigger(-0.8 * alpha)])
+        np.testing.assert_array_equal(chassis, [0.0, 0.0, 0.0])
+    # The fresh live chunk resumes chassis commands.
+    np.testing.assert_allclose(r.writes[-1][3], [0.05, 0.05, 0.05])
+
+    # Strict mode rejects the same endpoint before any motion.
+    args_big = main.Args(
+        strict_guards=True,
+        publish=True,
+        rtc=rtc,
+        smooth_takeoff=True,
+        max_steps=2,
+        open_loop_horizon=2,
+        rtc_warmup_steps=0,
+        rtc_calibration_steps=0,
+        rtc_inference_delay=1,
+        rtc_execution_horizon=3,
+    )
+    i2, r2, _ = rig(args_big)
+    big = ACTION.copy()
+    big[0] += 0.80
+    p2 = Policy(args_big, i2, r2)
+    p2.infer = lambda obs: {"actions": np.tile(big, (12, 1)), "rtc/chunk_id": 1, "rtc/action_horizon": 12}
+    with pytest.raises(ValueError, match="Takeoff deviation"):
+        main.run_policy(args_big, i2, p2)
+    i2.close()
+    assert not r2.writes
+
+    # 3. --no-smooth-takeoff still rejects 0.35 rad single-tick jump.
+    args_off = main.Args(
+        publish=True,
+        strict_guards=True,
+        rtc=rtc,
+        smooth_takeoff=False,
+        max_steps=2,
+        open_loop_horizon=2,
+        rtc_warmup_steps=0,
+        rtc_calibration_steps=0,
+        rtc_inference_delay=1,
+        rtc_execution_horizon=3,
+    )
+    i3, r3, _ = rig(args_off)
+    mid = ACTION.copy()
+    mid[0] += 0.35
+    p3 = Policy(args_off, i3, r3)
+    p3.infer = lambda obs: {"actions": np.tile(mid, (12, 1)), "rtc/chunk_id": 1, "rtc/action_horizon": 12}
+    with pytest.raises(ValueError, match="Joint step limit|Joint velocity limit"):
+        main.run_policy(args_off, i3, p3)
+    i3.close()
+    assert not r3.writes
+
+    for bad_vel in (0.0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="takeoff ramp velocity"):
+            main.Args(takeoff_ramp_vel=bad_vel).validate()
+
+
+@pytest.mark.parametrize("rtc", [False, True])
+def test_dry_run_smooth_takeoff_accepts_within_takeoff_dev(*, rtc):
+    args = main.Args(
+        publish=False,
+        rtc=rtc,
+        smooth_takeoff=True,
+        max_steps=3,
+        open_loop_horizon=3,
+        rtc_warmup_steps=0,
+        rtc_calibration_steps=0,
+        rtc_inference_delay=1,
+        rtc_execution_horizon=3,
+    )
+    i, r, _ = rig(args)
+    target = ACTION.copy()
+    target[0] += 0.35
+    p = Policy(args, i, r)
+    p.infer = lambda obs: {"actions": np.tile(target, (12, 1)), "rtc/chunk_id": 1, "rtc/action_horizon": 12}
+    main.run_policy(args, i, p)
+    i.close()
+    assert not r.writes
+    assert i.first_action is not None
+    assert i.first_action["takeoff_rad"] == pytest.approx(args.max_step_rad)
+    assert i.dry_last[0] == pytest.approx(BASE[0] + 0.35)
+
+
+def test_default_parameter_consistency_and_warnings(caplog):
+    from examples.teleavatar_v2_ee_sdk import main as ee_main
+    from examples.teleavatar_v2_ee_sdk.lib.sdk_interface import SDKConfig as EESDKConfig
+    from examples.teleavatar_v2_sdk.lib.sdk_interface import JointSDKConfig
+
+    cfg = JointSDKConfig()
+    args = main.Args()
+    ee_cfg = EESDKConfig()
+    ee_args = ee_main.Args()
+    guard = JointGuard(JointLimits.load())
+
+    assert cfg.max_joint_vel / cfg.control_frequency >= cfg.max_step_rad
+    assert cfg.max_tracking_error_rad >= cfg.max_takeoff_dev_rad >= cfg.max_command_dev_rad
+    assert args.ws_request_timeout == 120.0
+    assert ee_args.ws_request_timeout == 120.0
+    assert cfg.sensor_timeout == 2.0 and cfg.max_sensor_skew == 0.3
+    assert ee_cfg.sensor_timeout == 2.0 and ee_cfg.max_sensor_skew == 0.3
+    assert (
+        guard.max_joint_vel_rad_s,
+        guard.max_step_rad,
+        guard.max_takeoff_dev_rad,
+        guard.max_tracking_error_rad,
+        guard.max_command_dev_rad,
+    ) == (7.0, 0.15, 0.50, 0.50, 0.45)
+
+    with caplog.at_level("WARNING"):
+        JointSDKConfig(max_joint_vel=0.6, max_step_rad=0.15).validate()
+        JointSDKConfig(max_tracking_error_rad=0.20, max_command_dev_rad=0.45).validate()
+    assert any("max_joint_vel / control_frequency" in r.message for r in caplog.records)
+    assert any("max_tracking_error_rad" in r.message for r in caplog.records)
+
+
+def test_transient_gop_discontinuity_recovers_or_fails_strict():
+    # Split error messages: expired vs native GOP discontinuity.
+    now = [100.0]
+    r_msg = FakeRobot(lambda: now[0])
+    v_msg = SDKH265VideoInterface(
+        r_msg, sensor_timeout=1.0, decoder_factory=lambda _: ImmediateCodec(), clock=lambda: now[0]
+    )
+    p0 = dict(packet(), recv_mono_s=now[0])
+    v_msg.feed(p0)
+    r_msg.resets = 1
+    with pytest.raises(RuntimeError, match=r"Native GOP discontinuity \(frame_gen=0 != queue_resets=1\)"):
+        v_msg.metadata()
+    r_msg.resets = 0
+    now[0] += 1.5
+    with pytest.raises(RuntimeError, match=r"Expired image \(age=1\.500s > sensor_timeout=1\.000s\)"):
+        v_msg.metadata()
+
+    # Non-strict mode recovers when a new keyframe arrives within gop_wait_s.
+    r = FakeRobot(time.monotonic)
+    r.take_video_frame = lambda ms: (time.sleep(min(ms / 1000.0, 0.01)), None)[1]
+    v = SDKH265VideoInterface(r, sensor_timeout=2.0, decoder_factory=lambda _: ImmediateCodec())
+    i = TeleavatarV2JointSDKInterface(
+        main.Args(publish=True, strict_video_continuity=False, sensor_timeout=2.0), robot=r, video=v
+    )
+    i.connect()
+    try:
+        v.feed(packet())
+        i.enable_output()
+        r.resets = 1
+        delivered = threading.Event()
+
+        def feed_recovery():
+            time.sleep(0.05)
+            v.feed(dict(packet(), seq=20, timestamp_us=20, stream_generation=1, recv_mono_s=time.monotonic()))
+            delivered.set()
+
+        t = threading.Thread(target=feed_recovery, daemon=True)
+        t.start()
+        measured, _, _ = i.measured()
+        t.join(1.0)
+        assert delivered.is_set()
+        np.testing.assert_allclose(measured, BASE)
+    finally:
+        i.close()
+
+    # Strict mode fails immediately without waiting on native GOP discontinuity.
+    r2 = FakeRobot(time.monotonic)
+    r2.take_video_frame = lambda ms: (time.sleep(min(ms / 1000.0, 0.01)), None)[1]
+    v2 = SDKH265VideoInterface(r2, sensor_timeout=2.0, decoder_factory=lambda _: ImmediateCodec())
+    i2 = TeleavatarV2JointSDKInterface(
+        main.Args(publish=True, strict_video_continuity=True, sensor_timeout=2.0), robot=r2, video=v2
+    )
+    i2.connect()
+    try:
+        v2.feed(packet())
+        i2.enable_output()
+        r2.resets = 1
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="Native GOP discontinuity"):
+            i2.measured()
+        assert time.monotonic() - t0 < 0.1
+    finally:
+        i2.close()
+
+
+def test_actionable_joint_safety_diagnostics():
+    limits = JointLimits.load(margin=0.05)
+    guard = JointGuard(
+        limits,
+        strict_guards=True,
+        max_joint_vel_rad_s=2.0,
+        max_step_rad=0.05,
+        max_takeoff_dev_rad=0.15,
+        max_tracking_error_rad=0.20,
+        max_command_dev_rad=0.12,
+        clip_to_limits=False,
+    )
+    # Hard joint limit
+    hard = BASE.copy()
+    hard[7] = limits.upper[7] + 0.5
+    with pytest.raises(ValueError, match=r"Hard joint limit.*joint=7 \[r_joint1\].*value=.*limit=\["):
+        limits.check(hard)
+    # Soft joint limit
+    soft = BASE.copy()
+    soft[0] = limits.upper[0] - 0.01
+    with pytest.raises(ValueError, match=r"Soft joint limit.*joint=0 \[l_joint1\].*value=.*limit=\["):
+        limits.check(soft)
+    # Measured tracking deviation
+    prev_far = BASE.copy()
+    prev_far[2] += 0.25
+    with pytest.raises(ValueError, match=r"Measured tracking deviation.*joint=2 \[l_joint3\].*delta=0\.2500 > 0\.2000"):
+        guard.preflight(ACTION[None], measured=BASE, previous=prev_far, dt=1 / 45)
+    # Takeoff deviation
+    cmd_takeoff = ACTION.copy()
+    cmd_takeoff[1] += 0.18
+    with pytest.raises(ValueError, match=r"Takeoff deviation.*joint=1 \[l_joint2\].*delta=0\.1800 > 0\.1500"):
+        guard.preflight(cmd_takeoff[None], measured=BASE, previous=BASE, dt=1 / 45, takeoff=True)
+    # Command-to-feedback deviation
+    cmd_fb = ACTION.copy()
+    cmd_fb[9] += 0.14
+    with pytest.raises(ValueError, match=r"Command-to-feedback deviation.*joint=8 \[r_joint2\].*delta=0\.1400 > 0\.1200"):
+        guard.preflight(cmd_fb[None], measured=BASE, previous=BASE, dt=1 / 45, takeoff=False)
+    # Target tracking deviation
+    guard_track = JointGuard(
+        limits,
+        strict_guards=True,
+        max_joint_vel_rad_s=7.0,
+        max_step_rad=0.30,
+        max_takeoff_dev_rad=0.40,
+        max_tracking_error_rad=0.10,
+        max_command_dev_rad=0.40,
+        clip_to_limits=False,
+    )
+    cmd_track = ACTION.copy()
+    cmd_track[3] += 0.15
+    with pytest.raises(ValueError, match=r"Target tracking deviation.*joint=3 \[l_joint4\].*delta=0\.1500 > 0\.1000"):
+        guard_track.preflight(cmd_track[None], measured=BASE, previous=BASE, dt=1 / 45, takeoff=True)
+    # Joint step limit
+    cmd_step = ACTION.copy()
+    cmd_step[4] += 0.08
+    with pytest.raises(ValueError, match=r"Joint step limit.*step=0.*joint=4 \[l_joint5\].*delta=0\.0800 > 0\.0500"):
+        guard.preflight(cmd_step[None], measured=BASE, previous=BASE, dt=1 / 45)
+    # Joint velocity limit
+    cmd_vel = ACTION.copy()
+    cmd_vel[5] += 0.048
+    with pytest.raises(ValueError, match=r"Joint velocity limit.*step=0.*joint=5 \[l_joint6\].*delta=0\.0480 > 0\.0444"):
+        guard.preflight(cmd_vel[None], measured=BASE, previous=BASE, dt=1 / 45)
+
+
+@pytest.mark.parametrize("rtc", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+def test_takeoff_uses_fresh_live_observation_for_ood_chunk(*, rtc, strict):
+    args = main.Args(
+        publish=True, rtc=rtc, strict_guards=strict, max_steps=1, open_loop_horizon=2,
+        rtc_warmup_steps=0, rtc_calibration_steps=0, rtc_inference_delay=1, rtc_execution_horizon=3,
+    )
+    interface, robot, _ = rig(args)
+    policy = Policy(args, interface, robot)
+    phases = []
+    stamps = []
+    get_obs = interface.get_policy_observation
+
+    def observe(prompt):
+        obs = get_obs(prompt)
+        stamps.append(obs["_ee_observed_at"])
+        return obs
+
+    def infer(obs):
+        assert "_ee_observed_at" not in obs
+        phases.append(interface.phase)
+        target = ACTION.copy()
+        target[0] += 0.2 if len(phases) == 1 else 0.38
+        return {"actions": np.tile(target, (12, 1)), "rtc/chunk_id": len(phases), "rtc/action_horizon": 12}
+
+    interface.get_policy_observation = observe
+    policy.infer = infer
+    if strict:
+        with pytest.raises(ValueError, match="Joint step limit"):
+            main.run_policy(args, interface, policy)
+        assert robot.last[0] == pytest.approx(BASE[0] + 0.2)
+    else:
+        main.run_policy(args, interface, policy)
+        assert robot.last[0] == pytest.approx(BASE[0] + 0.2 + args.max_step_rad)
+    assert phases == [Phase.READ_ONLY, Phase.CONTROLLING]
+    assert stamps[1] > stamps[0]
+    assert robot.log.count("reset") == int(rtc)
+
+
+def test_images_recovers_on_gop_discontinuity_during_rgb_conversion():
+    canvas = marked_canvas()
+
+    class RgbCodec:
+        def __init__(self, on_convert):
+            self.on_convert = on_convert
+
+        def decode(self, pkt):
+            cb = self.on_convert
+
+            class Frame:
+                width = 1280
+                height = 2720
+                is_corrupt = False
+                pts = pkt.pts
+                opaque = pkt.opaque
+
+                def to_ndarray(self, format):
+                    assert format == "rgb24"
+                    if cb is not None:
+                        cb(pkt.pts)
+                    return canvas
+
+            return [Frame()]
+
+    # Case 1: gop_wait_s=0.5 recovers when GOP reset + delayed new-generation keyframe occur during RGB conversion.
+    r = FakeRobot(time.monotonic)
+    triggered = threading.Event()
+
+    def inject_gop_during_rgb(pts):
+        if pts == 1 and not triggered.is_set():
+            triggered.set()
+            r.resets = 1
+            v._reset("discontinuities")  # noqa: SLF001
+
+            def deliver_keyframe():
+                time.sleep(0.05)
+                v.feed(dict(packet(), seq=20, timestamp_us=20, stream_generation=1, recv_mono_s=time.monotonic()))
+
+            threading.Thread(target=deliver_keyframe, daemon=True).start()
+
+    v = SDKH265VideoInterface(r, sensor_timeout=2.0, decoder_factory=lambda _: RgbCodec(inject_gop_during_rgb))
+    v.feed(dict(packet(), recv_mono_s=time.monotonic()))
+    imgs, meta = v.images(gop_wait_s=0.5)
+    assert triggered.is_set()
+    assert meta["stream_generation"] == 1
+    assert meta["seq"] == 20
+    assert set(imgs) == set(VIEWS)
+
+    # Case 2: gop_wait_s=0.0 still fails strictly with "Image expired during RGB conversion"
+    # even if a new-generation keyframe has already arrived during RGB conversion.
+    r2 = FakeRobot(time.monotonic)
+    triggered2 = False
+
+    def inject_new_gen_sync(pts):
+        nonlocal triggered2
+        if pts == 1 and not triggered2:
+            triggered2 = True
+            r2.resets = 1
+            v2.feed(dict(packet(), seq=20, timestamp_us=20, stream_generation=1, recv_mono_s=time.monotonic()))
+
+    v2 = SDKH265VideoInterface(r2, sensor_timeout=2.0, decoder_factory=lambda _: RgbCodec(inject_new_gen_sync))
+    v2.feed(dict(packet(), recv_mono_s=time.monotonic()))
+    with pytest.raises(RuntimeError, match="Image expired during RGB conversion"):
+        v2.images(gop_wait_s=0.0)
+    assert triggered2
+
+
+def test_enable_chassis_disables_motion_phase_gop_wait():
+    # With enable_chassis=True, CONTROLLING phase uses gop_wait_s=0.0 and fails immediately on GOP discontinuity.
+    r_ch = FakeRobot(time.monotonic)
+    r_ch.take_video_frame = lambda ms: (time.sleep(min(ms / 1000.0, 0.01)), None)[1]
+    v_ch = SDKH265VideoInterface(r_ch, sensor_timeout=2.0, decoder_factory=lambda _: ImmediateCodec())
+    i_ch = TeleavatarV2JointSDKInterface(
+        main.Args(publish=True, enable_chassis=True, strict_video_continuity=False, sensor_timeout=2.0),
+        robot=r_ch,
+        video=v_ch,
+    )
+    i_ch.connect()
+    try:
+        v_ch.feed(packet())
+        assert i_ch._gop_wait_s() == 2.0  # noqa: SLF001
+        i_ch.enable_output()
+        assert i_ch._gop_wait_s() == 0.0  # noqa: SLF001
+        i_ch.submit(np.r_[ACTION, 0.0, 0.0, 0.0], time.monotonic())
+        assert i_ch.phase == Phase.CONTROLLING
+        assert i_ch._gop_wait_s() == 0.0  # noqa: SLF001
+        r_ch.resets = 1
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="Native GOP discontinuity"):
+            i_ch.measured()
+        assert time.monotonic() - t0 < 0.1
+    finally:
+        i_ch.close()
+
+    # With enable_chassis=False, CONTROLLING phase still waits up to 0.5s and recovers cleanly.
+    r_arm = FakeRobot(time.monotonic)
+    r_arm.take_video_frame = lambda ms: (time.sleep(min(ms / 1000.0, 0.01)), None)[1]
+    v_arm = SDKH265VideoInterface(r_arm, sensor_timeout=2.0, decoder_factory=lambda _: ImmediateCodec())
+    i_arm = TeleavatarV2JointSDKInterface(
+        main.Args(publish=True, enable_chassis=False, strict_video_continuity=False, sensor_timeout=2.0),
+        robot=r_arm,
+        video=v_arm,
+    )
+    i_arm.connect()
+    try:
+        v_arm.feed(packet())
+        i_arm.enable_output()
+        i_arm.submit(ACTION, time.monotonic())
+        assert i_arm.phase == Phase.CONTROLLING
+        assert i_arm._gop_wait_s() == pytest.approx(0.5)  # noqa: SLF001
+        r_arm.resets = 1
+        delivered = threading.Event()
+
+        def recover():
+            time.sleep(0.05)
+            v_arm.feed(dict(packet(), seq=20, timestamp_us=20, stream_generation=1, recv_mono_s=time.monotonic()))
+            delivered.set()
+
+        t = threading.Thread(target=recover, daemon=True)
+        t.start()
+        measured, _, _ = i_arm.measured()
+        t.join(1.0)
+        assert delivered.is_set()
+        np.testing.assert_allclose(measured, BASE)
+    finally:
+        i_arm.close()
+
+
+@pytest.mark.parametrize("smooth", [False, True])
+def test_open_loop_cold_start_before_admission(*, smooth):
+    args = main.Args(
+        publish=True, smooth_takeoff=smooth, sensor_timeout=0.08, initial_action_timeout=0.08,
+        open_loop_horizon=2, max_steps=3,
+    )
+    interface, robot, _ = rig(args)
+    policy = Policy(args, interface, robot)
+    phases = []
+
+    def infer(obs):
+        assert "_ee_observed_at" not in obs
+        phases.append(interface.phase)
+        if len(phases) == 1:
+            time.sleep(0.12)  # Longer than either live deadline.
+            assert "admit" not in robot.log
+        chunk = np.tile(ACTION, (12, 1))
+        chunk[:, 0] += 0.04 * len(phases)
+        return {"actions": chunk}
+
+    policy.infer = infer
+    main.run_policy(args, interface, policy)
+    assert phases == [Phase.READ_ONLY, Phase.CONTROLLING if smooth else Phase.HOLDING, Phase.CONTROLLING]
+    # Two rows per chunk. The third live step is blended with the previously submitted action.
+    assert [w[0][0] for w in robot.writes[-3:]] == pytest.approx([BASE[0] + 0.08] * 3)

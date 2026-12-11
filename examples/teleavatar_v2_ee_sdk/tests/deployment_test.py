@@ -87,7 +87,7 @@ class Robot(FakeRobot):
     def submit_pose(self, gen, poses, grip, remaining, issued):
         assert not self.halted
         assert gen == 6
-        assert 0 < remaining <= 1
+        assert 0 < remaining <= 2
         self.target_reached()
         self.commanded = np.array(poses)
         self.stage_at = issued + 0.005
@@ -306,7 +306,7 @@ def test_step_and_chunk_fail_closed(fault):
 def test_supervisor_cancels_on_video_loss_and_close_retains_blocked_reader():
     i, r, v = rig()
     i.enable_output()
-    v.age = 1.2
+    v.age = 2.5
     i.watch.join(timeout=1.0)
     assert r.halted
     assert i.phase == Phase.LATCHED_STOP

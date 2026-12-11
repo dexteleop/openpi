@@ -27,10 +27,6 @@ from examples.teleavatar_v2_sdk import main
 from examples.teleavatar_v2_sdk.lib import rollout_recorder as recorder
 from examples.teleavatar_v2_sdk.lib.sdk_video_interface import SDKH265VideoInterface
 from examples.teleavatar_v2_sdk.tests import deployment_test as deployment
-from openpi.models.model import ModelType
-from openpi.policies.teleavatar_v2_ee_policy import TeleavatarEEInputs
-from openpi.policies.teleavatar_v2_policy import TeleavatarInputs
-from openpi.policies.teleavatar_v2_policy import TeleavatarOutputs
 
 # Physical positions on the SDK canvas, independently of the exporter's crop table.
 CAMERAS = {
@@ -52,7 +48,7 @@ def bitstream():
     return encode_stream(repeat_headers=True)
 
 
-def encode_stream(*, repeat_headers, full_range=False):
+def encode_stream(*, repeat_headers, full_range=False, bframes=0):
     encoder = av.CodecContext.create("libx265", "w")
     encoder.width, encoder.height, encoder.pix_fmt = 1280, 2720, "yuv420p"
     encoder.time_base = Fraction(1, FPS)
@@ -60,7 +56,7 @@ def encode_stream(*, repeat_headers, full_range=False):
     encoder.options = {
         "preset": "ultrafast",
         "x265-params": f"pools=none:frame-threads=1:log-level=error:repeat-headers={int(repeat_headers)}:"
-        "keyint=6:min-keyint=6:bframes=0:scenecut=0:open-gop=0:lossless=1",
+        f"keyint=6:min-keyint=6:bframes={bframes}:b-adapt=0:scenecut=0:open-gop=0:lossless=1",
     }
     if not repeat_headers:
         encoder.flags |= av.codec.context.Flags.global_header
@@ -85,7 +81,8 @@ def encode_stream(*, repeat_headers, full_range=False):
         frame.pts = seq
         units.extend(encoder.encode(frame))
     units.extend(encoder.encode(None))
-    assert [p.pts for p in units] == list(range(12))
+    assert sorted(p.pts for p in units) == list(range(12))
+    assert ([p.pts for p in units] != list(range(12))) == bool(bframes)
     assert [p.pts for p in units if p.is_keyframe] == [0, 6]
     return [
         {
@@ -98,7 +95,7 @@ def encode_stream(*, repeat_headers, full_range=False):
             "stream_generation": 0,
             "layout_version": 1,
             "key_frame": unit.is_keyframe,
-            "timestamp_us": 1000 + round(seq * 1e6 / FPS),
+            "timestamp_us": 1000 + round(unit.pts * 1e6 / FPS),
             "recv_time_us": 2000 + round(seq * 1e6 / FPS),
             "recv_mono_s": 10 + seq / FPS,
             "callback_mono_s": 10 + seq / FPS,
@@ -241,6 +238,46 @@ def check_pixels(sample, seq):
             np.testing.assert_array_equal(image[:, 64, 96 + bit * 96], np.full(3, (seq >> bit) & 1))
 
 
+@pytest.mark.parametrize("codec", ["libx264", "libx265"])
+def test_offline_threaded_transcode_matches_serial_decode(tmp_path, monkeypatch, capsys, codec):
+    units = encode_stream(repeat_headers=True, bframes=2)
+    display_indices = [round((p["timestamp_us"] - 1000) * FPS / 1e6) for p in units]
+    units[1]["timestamp_us"] = units[0]["timestamp_us"]
+    capture = make_recorder(tmp_path)
+    capture.start_live({})
+    for packet in units:
+        capture.on_video_packet(packet)
+        capture.record_step(packet["seq"], "open_loop", context(packet["seq"], packet))
+    capture.stop_live()
+    capture.finish_session({}, disconnected=False)
+    packets = lines(capture.raw / "video_packets.jsonl")
+    alignment = [(p, p["recv_mono_s"]) for p in packets]
+
+    def export(name):
+        paths = {k: tmp_path / name / (k + ".mp4") for k in recorder.CROPS}
+        selected, stats, _ = recorder._transcode(capture.raw, packets, alignment, paths, FPS, codec, "hevc")
+        assert selected == packets
+        assert (stats["exact"], stats["prior"], stats["nearest"]) == (len(units), 0, 0)
+        return paths
+
+    clock = iter(range(len(units) + 1))
+    assert recorder._offline_decoder("hevc").thread_type == av.codec.context.ThreadType.AUTO
+    with monkeypatch.context() as patch:
+        patch.setattr(recorder, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+        threaded = export("threaded")
+    assert "Finalizing rollout: 2/12 frames (16%)" in capsys.readouterr().out
+    monkeypatch.setattr(recorder, "_offline_decoder", recorder.create_decoder)
+    serial = export("serial")
+    for camera in threaded:
+        with av.open(str(threaded[camera])) as output, av.open(str(serial[camera])) as reference:
+            assert output.streams.video[0].frames == reference.streams.video[0].frames == len(units)
+            frames = zip(output.decode(video=0), reference.decode(video=0), display_indices, strict=True)
+            for frame, expected, seq in frames:
+                np.testing.assert_array_equal(frame.to_ndarray(), expected.to_ndarray())
+                marker = recorder._plane(frame.planes[0])[64, 96:385:96]
+                np.testing.assert_array_equal(marker > 128, [bool(seq & (1 << bit)) for bit in range(4)])
+
+
 @pytest.mark.parametrize("backend", ["pyav", None], ids=["pyav", "default"])
 def test_lerobot_append_and_pixels(dataset, backend):
     ds = LeRobotDataset(repo_id="local/test_rollout", root=dataset, video_backend=backend)
@@ -268,6 +305,7 @@ def test_lerobot_append_and_pixels(dataset, backend):
 
 
 def test_openpi_delta_timestamps_joint_ee_and_replay(dataset):
+    joint_policy, ee_policy = deployment.wire_policies()
     ds = LeRobotDataset(
         repo_id="local/test_rollout", root=dataset, video_backend="pyav", delta_timestamps={"action": [0, 1 / FPS]}
     )
@@ -281,19 +319,19 @@ def test_openpi_delta_timestamps_joint_ee_and_replay(dataset):
         state = native_state(3)
         positions = np.concatenate([a["joint"]["position"] for a in state["arm"]])
         expected = np.stack([action(i, chassis=chassis) for i in (step, step + 1)])
-        converted = TeleavatarInputs(ModelType.PI05, include_chassis_actions=chassis)(data)
+        converted = joint_policy.TeleavatarInputs("pi05", include_chassis_actions=chassis)(data)
         assert converted["prompt"] == sample["task"]
         np.testing.assert_array_equal(converted["state"], positions)
         triggers = expected.copy()
         triggers[:, [7, 15]] = [0.05, 0.55]
         np.testing.assert_allclose(converted["actions"], triggers, rtol=1e-6)
         np.testing.assert_allclose(
-            TeleavatarOutputs(include_chassis_actions=chassis)(converted)["actions"], expected, rtol=1e-6
+            joint_policy.TeleavatarOutputs(include_chassis_actions=chassis)(converted)["actions"], expected, rtol=1e-6
         )
         np.testing.assert_allclose(sample["action.gripper_trigger"], triggers[0, [7, 15]])
         # Joint recordings have measured EE state; the Joint policy commands no EE target.
         ee_data = {k: v for k, v in data.items() if k != "action"}
-        ee = TeleavatarEEInputs(ModelType.PI05, include_gripper_state=True)(ee_data)["state"]
+        ee = ee_policy.TeleavatarEEInputs("pi05", include_gripper_state=True)(ee_data)["state"]
         for side, seq in enumerate((2, 3)):
             arm = state["arm"][side]
             assert arm["gripper"]["fresh"] == 0
@@ -397,8 +435,10 @@ def sdk_integers(state):
 
 
 @pytest.mark.parametrize("rtc", [False, True], ids=["Open-Loop", "RTC"])
-def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, *, rtc):
+def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, caplog, capsys, *, rtc):
     from openpi_client import websocket_client_policy
+
+    caplog.set_level("INFO", logger=main.__name__)
 
     args = main.Args(
         record_rollout=str(tmp_path),
@@ -413,7 +453,11 @@ def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, *,
         max_sensor_skew=5,
     )
     robot = deployment.FakeRobot(time.monotonic)
-    robot.state_edit = sdk_integers
+    def vr_holds_authority(state):
+        sdk_integers(state)
+        state["authority_active"] = 0
+
+    robot.state_edit = vr_holds_authority
     robot.link_stats = dict
     video = SDKH265VideoInterface(robot, resize=True, sensor_timeout=5)
     interface = main.TeleavatarV2JointSDKInterface(args, robot=robot, video=video)
@@ -441,14 +485,23 @@ def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, *,
     enable_output = interface.enable_output
 
     def enable():
+        assert sum("still held by VR?" in msg for msg in caplog.messages) == 1
+        assert not (tmp_path / "raw/episode_000000").exists()
+        enable_output()
+
+    monkeypatch.setattr(interface, "enable_output", enable)
+    start_feedback = robot.start_feedback
+
+    def start_recording():
+        assert robot.writes and robot.target_reached()
         meta = json.loads((tmp_path / "raw/episode_000000/rollout_meta.json").read_text())
         assert meta["status"] == "recording"
         assert meta["writer_error"] is None
         assert (meta["fps"], meta["prompt"], meta["config"]["publish"]) == (FPS, args.prompt, True)
         assert "session_info" in meta
-        enable_output()
+        start_feedback()
 
-    monkeypatch.setattr(interface, "enable_output", enable)
+    monkeypatch.setattr(robot, "start_feedback", start_recording)
     if rtc:
         infer = client.infer
 
@@ -462,7 +515,10 @@ def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, *,
     submit = interface.submit
 
     def interrupted_submit(*args, **kwargs):
-        n = len(robot.writes)
+        if not interface.capture_submit:
+            assert not (tmp_path / "raw/episode_000000").exists()
+            return submit(*args, **kwargs)
+        n = interface.accepted_submits
         if n == 3:
             raise KeyboardInterrupt
         feed(n + 2)
@@ -490,16 +546,17 @@ def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, *,
     monkeypatch.setattr(interface, "close", closed)
     monkeypatch.setattr(recorder.RolloutRecorder, "finalize", finalized)
     monkeypatch.setattr(recorder, "_transcode", transcoded)
-    with pytest.raises(KeyboardInterrupt) as interrupt:
-        main.main(args)
-    assert not getattr(interrupt.value, "__notes__", [])
+    assert main.main(args) is None
+    assert sum("Playback 3 steps" in msg for msg in caplog.messages) == 1
+    assert "Finalizing rollout..." in caplog.messages
+    assert "StopReport" not in capsys.readouterr().out
     events = ["stop", "close", "interface.close returned", "finalize", "transcode"]
     marks = [robot.log.index(event) for event in events]
     assert marks == sorted(marks)
     raw = tmp_path / "raw/episode_000000"
     steps = lines(raw / "steps_raw.jsonl")
     assert [r["mode"] for r in steps] == ["rtc" if rtc else "open_loop"] * 3
-    for row, (joints, triggers, _, _) in zip(steps, robot.writes, strict=True):
+    for row, (joints, triggers, _, _) in zip(steps, robot.writes[-3:], strict=True):
         np.testing.assert_array_equal(row["action"][:7] + row["action"][8:15], joints)
         np.testing.assert_array_equal(row["grip_trigger"], triggers)
     if rtc:
@@ -509,7 +566,7 @@ def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, *,
     assert [r["video"]["seq"] for r in steps] == [2, 3, 4]
     assert json.loads((raw / "rollout_meta.json").read_text())["split_stats"]["exact"] == 3
     ds = LeRobotDataset(repo_id="local/test_rollout", root=tmp_path, video_backend="pyav")
-    assert len(ds) == len(robot.writes) == 3
+    assert len(ds) == interface.accepted_submits == 3
     check_pixels(ds[0], 2)
     check_pixels(ds[-1], 4)
 
@@ -532,9 +589,7 @@ def test_run_policy_zero_step_interrupt(tmp_path, monkeypatch, dataset, *, exist
 
     client.infer = interrupt
     monkeypatch.setattr(recorder.RolloutRecorder, "finalize", lambda _: pytest.fail("finalized empty episode"))
-    with pytest.raises(KeyboardInterrupt) as caught:
-        main.run_policy(args, interface, client)
-    assert not getattr(caught.value, "__notes__", [])
+    assert main.run_policy(args, interface, client) is None
     assert robot.log.index("stop") < robot.log.index("close")
     assert {p.name: p.read_bytes() for p in (tmp_path / "meta").glob("*")} == manifests
     assert sorted((tmp_path / "raw").glob("episode_*")) == raw_dirs
@@ -660,7 +715,7 @@ def test_interrupt_after_submit_preserves_unrecorded_step(tmp_path, monkeypatch,
         raise KeyboardInterrupt
 
     monkeypatch.setattr(interface, "submit", interrupt_on_return)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(ValueError, match="expected 1 accepted steps"):
         main.run_policy(args, interface, deployment.Policy(args, interface, robot))
     raw = tmp_path / "raw/episode_000000"
     assert json.loads((raw / "rollout_meta.json").read_text())["accepted_steps"] == 1
@@ -672,7 +727,7 @@ def test_interrupt_after_submit_preserves_unrecorded_step(tmp_path, monkeypatch,
 
 
 def test_latch_after_native_submit_preserves_unrecorded_step(tmp_path, monkeypatch):
-    args = main.Args(record_rollout=str(tmp_path), publish=True)
+    args = main.Args(record_rollout=str(tmp_path), publish=True, smooth_takeoff=False)
     interface, robot, video = deployment.rig(args)
     robot.state_edit = sdk_integers
     robot.link_stats = video.diagnostics = dict
@@ -769,6 +824,7 @@ def test_finalize_rejects_malformed_jsonl(dataset, tmp_path, name, status, tail)
 
 
 def test_clipped_gripper_round_trip(tmp_path, bitstream):
+    joint_policy, _ = deployment.wire_policies()
     capture = make_recorder(tmp_path, rollout_video_codec="libx264")
     packet = bitstream[0]
     ctx = context(0, packet)
@@ -786,7 +842,7 @@ def test_clipped_gripper_round_trip(tmp_path, bitstream):
     data["action"] = np.asarray(sample["action"])[None, :]
     np.testing.assert_array_equal(data["action"][0, [39, 47]], [2.0, 2.0])
     np.testing.assert_array_equal(data["action"][0, 48:62], np.zeros(14))
-    inputs = TeleavatarInputs(ModelType.PI05)(data)
+    inputs = joint_policy.TeleavatarInputs("pi05")(data)
     np.testing.assert_array_equal(inputs["actions"][0, [7, 15]], [0.0, 0.0])
     _, _, left, right, _ = load_episode(tmp_path, 0, "action")
     assert left[0] == right[0] == 0.0
@@ -1143,3 +1199,224 @@ def test_live_enqueue_p99_and_export_throughput(tmp_path, bitstream, monkeypatch
     assert counts["video_packets"] == counts["exact"] == ticks
     # A loose offline regression bound also accommodates three simultaneous software encoders.
     assert ticks / elapsed > 5
+
+
+def test_rollout_exports_mp4_on_clean_post_latch_abort(tmp_path, monkeypatch, bitstream):
+    from openpi_client import websocket_client_policy
+
+    args = main.Args(
+        record_rollout=str(tmp_path),
+        publish=True,
+        rtc=False,
+        smooth_takeoff=False,
+        rollout_video_codec="libx264",
+        sensor_timeout=5,
+        max_sensor_skew=5,
+    )
+    robot = deployment.FakeRobot(time.monotonic)
+    robot.state_edit = sdk_integers
+    robot.link_stats = lambda: (_ for _ in ()).throw(RuntimeError("link_stats unavailable after latch"))
+    video = SDKH265VideoInterface(robot, resize=True, sensor_timeout=5)
+    interface = main.TeleavatarV2JointSDKInterface(args, robot=robot, video=video)
+    client = deployment.Policy(args, interface, robot)
+    monkeypatch.setattr(main, "TeleavatarV2JointSDKInterface", lambda _: interface)
+    monkeypatch.setattr(websocket_client_policy, "WebsocketClientPolicy", lambda **_: client)
+
+    def feed(i):
+        video.feed(dict(bitstream[i], recv_mono_s=time.monotonic()))
+
+    monkeypatch.setattr(video, "start", lambda: (feed(0), feed(1)))
+
+    orig_submit = interface.submit
+
+    def latch_after_three(*a, **kw):
+        n = len(robot.writes)
+        if n == 3:
+            robot.halted = True
+            raise RuntimeError("Output latched: Sensor health rejected")
+        feed(n + 2)
+        return orig_submit(*a, **kw)
+
+    monkeypatch.setattr(interface, "submit", latch_after_three)
+    monkeypatch.setattr(video, "diagnostics", lambda: (_ for _ in ()).throw(RuntimeError("video closed")))
+    # Simulate C++ latch report: teardown completes cleanly, but report["errors"] is non-empty.
+    orig_close = robot.close
+
+    def close_with_latch_error():
+        report = orig_close()
+        return {**report, "complete": True, "errors": ["Sensor health rejected"]}
+
+    monkeypatch.setattr(robot, "close", close_with_latch_error)
+
+    with pytest.raises(RuntimeError, match="Sensor health rejected") as caught:
+        main.main(args)
+    # Cleanup note is still preserved on the primary exception.
+    assert any("Sensor health rejected" in note for note in getattr(caught.value, "__notes__", []))
+
+    parquet = tmp_path / "data/chunk-000/episode_000000.parquet"
+    assert parquet.is_file()
+    for video_key in recorder.CROPS:
+        mp4 = tmp_path / recorder.VIDEO_PATH.format(episode_chunk=0, video_key=video_key, episode_index=0)
+        assert mp4.is_file() and mp4.stat().st_size > 0
+    ds = LeRobotDataset(repo_id="local/post_latch", root=tmp_path, video_backend="pyav")
+    assert len(ds) == 3
+    check_pixels(ds[0], 2)
+    check_pixels(ds[-1], 4)
+
+
+@pytest.mark.parametrize("failure_mode", ["incomplete_interface", "transport_close_fails"])
+def test_rollout_skips_export_and_prints_hint_when_not_disconnected(
+    tmp_path, monkeypatch, bitstream, capsys, failure_mode
+):
+    from openpi_client import websocket_client_policy
+
+    args = main.Args(
+        record_rollout=str(tmp_path),
+        publish=True,
+        rtc=False,
+        smooth_takeoff=False,
+        rollout_video_codec="libx264",
+        sensor_timeout=5,
+        max_sensor_skew=5,
+    )
+    robot = deployment.FakeRobot(time.monotonic)
+    robot.state_edit = sdk_integers
+    robot.link_stats = dict
+    video = SDKH265VideoInterface(robot, resize=True, sensor_timeout=5)
+    interface = main.TeleavatarV2JointSDKInterface(args, robot=robot, video=video)
+    client = deployment.Policy(args, interface, robot)
+    monkeypatch.setattr(main, "TeleavatarV2JointSDKInterface", lambda _: interface)
+    monkeypatch.setattr(websocket_client_policy, "WebsocketClientPolicy", lambda **_: client)
+
+    def feed(i):
+        video.feed(dict(bitstream[i], recv_mono_s=time.monotonic()))
+
+    monkeypatch.setattr(video, "start", lambda: (feed(0), feed(1)))
+
+    orig_submit = interface.submit
+
+    def abort_after_two(*a, **kw):
+        n = len(robot.writes)
+        if n == 2:
+            raise RuntimeError("runtime abort")
+        feed(n + 2)
+        return orig_submit(*a, **kw)
+
+    monkeypatch.setattr(interface, "submit", abort_after_two)
+    if failure_mode == "incomplete_interface":
+        monkeypatch.setattr(
+            robot,
+            "close",
+            lambda: {"complete": False, "errors": ["close timed out"], "commands_attempted": True},
+        )
+    else:
+        monkeypatch.setattr(client, "close", lambda: (_ for _ in ()).throw(RuntimeError("transport stuck")))
+
+    with pytest.raises(RuntimeError, match="runtime abort"):
+        main.main(args)
+
+    raw = tmp_path / "raw/episode_000000"
+    assert (raw / "states_native.parquet").is_file()
+    assert (raw / "composite.h265").is_file()
+    assert (raw / "steps_raw.jsonl").is_file()
+    assert not (tmp_path / "data").exists()
+    assert not (tmp_path / "videos").exists()
+    out = capsys.readouterr().out
+    assert str(raw) in out
+    assert "finalize" in out
+
+
+def test_rollout_takeoff_abort_leaves_no_episode_and_allows_next_run(tmp_path, monkeypatch, bitstream):
+    from openpi_client import websocket_client_policy
+
+    monkeypatch.setattr(main, "wait_tick", lambda _deadline: time.monotonic())
+    iface_cls = main.TeleavatarV2JointSDKInterface
+
+    def make_env(*, strict=False):
+        args = main.Args(
+            strict_guards=strict,
+            record_rollout=str(tmp_path),
+            publish=True,
+            rtc=False,
+            smooth_takeoff=True,
+            takeoff_ramp_vel=1.0,
+            rollout_video_codec="libx264",
+            sensor_timeout=5,
+            max_sensor_skew=5,
+            max_steps=2,
+            open_loop_horizon=4,
+        )
+        robot = deployment.FakeRobot(time.monotonic)
+        robot.state_edit = sdk_integers
+        robot.link_stats = dict
+        video = SDKH265VideoInterface(robot, resize=True, sensor_timeout=5)
+        interface = iface_cls(args, robot=robot, video=video)
+        client = deployment.Policy(args, interface, robot)
+        return args, robot, video, interface, client
+
+    # Strict endpoint rejection happens before the recorder creates an episode.
+    args0, robot0, video0, interface0, client0 = make_env(strict=True)
+    big = deployment.ACTION.copy()
+    big[0] += 0.80
+    client0.infer = lambda _obs: {"actions": np.tile(big, (12, 1)), "rtc/chunk_id": 1, "rtc/action_horizon": 12}
+    monkeypatch.setattr(main, "TeleavatarV2JointSDKInterface", lambda _: interface0)
+    monkeypatch.setattr(websocket_client_policy, "WebsocketClientPolicy", lambda **_: client0)
+    monkeypatch.setattr(video0, "start", lambda: video0.feed(dict(bitstream[0], recv_mono_s=time.monotonic())))
+    with pytest.raises(ValueError, match="Takeoff deviation"):
+        main.main(args0)
+    assert not list((tmp_path / "raw").glob("*"))
+    assert not (tmp_path / "meta/info.json").exists()
+
+    # A fault after two accepted ramp waypoints also leaves the episode index free.
+    args1, robot1, video1, interface1, client1 = make_env()
+    target = deployment.ACTION.copy()
+    target[0] += 0.35
+    client1.infer = lambda _obs: {"actions": np.tile(target, (12, 1)), "rtc/chunk_id": 1, "rtc/action_horizon": 12}
+    monkeypatch.setattr(main, "TeleavatarV2JointSDKInterface", lambda _: interface1)
+    monkeypatch.setattr(websocket_client_policy, "WebsocketClientPolicy", lambda **_: client1)
+
+    def feed1(idx):
+        video1.feed(dict(bitstream[idx], recv_mono_s=time.monotonic()))
+
+    monkeypatch.setattr(video1, "start", lambda: (feed1(0), feed1(1)))
+    orig_submit1 = interface1.submit
+
+    def abort_on_third_ramp_wp(*a, **kw):
+        n = len(robot1.writes)
+        if n == 2:
+            raise RuntimeError("takeoff ramp fault")
+        feed1(n + 2)
+        return orig_submit1(*a, **kw)
+
+    monkeypatch.setattr(interface1, "submit", abort_on_third_ramp_wp)
+    with pytest.raises(RuntimeError, match="takeoff ramp fault"):
+        main.main(args1)
+
+    assert not (tmp_path / "raw/episode_000000").exists()
+    assert not (tmp_path / "meta/info.json").exists()
+    assert len(robot1.writes) == 2
+    assert interface1.accepted_submits == 0
+    assert not list((tmp_path / "raw").iterdir())
+
+    # 3. A subsequent RolloutRecorder run into the same dataset dir starts cleanly without FileExistsError.
+    args2, robot2, video2, interface2, client2 = make_env()
+    monkeypatch.setattr(main, "TeleavatarV2JointSDKInterface", lambda _: interface2)
+    monkeypatch.setattr(websocket_client_policy, "WebsocketClientPolicy", lambda **_: client2)
+
+    def feed2(idx):
+        video2.feed(dict(bitstream[idx], recv_mono_s=time.monotonic()))
+
+    monkeypatch.setattr(video2, "start", lambda: (feed2(0), feed2(1)))
+    orig_submit2 = interface2.submit
+
+    def feed_and_submit(*a, **kw):
+        feed2(len(robot2.writes) + 2)
+        return orig_submit2(*a, **kw)
+
+    monkeypatch.setattr(interface2, "submit", feed_and_submit)
+    main.main(args2)
+    assert (tmp_path / "meta/info.json").is_file()
+    info = json.loads((tmp_path / "meta/info.json").read_text())
+    assert info["total_episodes"] == 1
+    assert info["total_frames"] == 2
+    assert (tmp_path / "raw/episode_000000").is_dir()

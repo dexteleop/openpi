@@ -10,10 +10,41 @@ from .contract import validate_chunk
 
 LOGGER = logging.getLogger(__name__)
 ARM_CONFIG = Path(__file__).resolve().parents[3] / "arm_config.yml"
+JOINT_NAMES = (
+    "l_joint1",
+    "l_joint2",
+    "l_joint3",
+    "l_joint4",
+    "l_joint5",
+    "l_joint6",
+    "l_joint7",
+    "r_joint1",
+    "r_joint2",
+    "r_joint3",
+    "r_joint4",
+    "r_joint5",
+    "r_joint6",
+    "r_joint7",
+)
 
 
 def joints(actions):
     return np.concatenate((actions[..., :7], actions[..., 8:15]), axis=-1)
+
+
+def _fmt_joint_dev(prefix, diff, limit):
+    j = int(np.argmax(diff))
+    return f"{prefix} (joint={j} [{JOINT_NAMES[j]}], delta={float(diff[j]):.4f} > {limit:.4f} rad)"
+
+
+def _delta_bounds(origin, cap):
+    # An endpoint rounded outwards can fail the native abs(target - origin) <= cap check.
+    origin = np.asarray(origin, dtype=np.float64)
+    low, high = origin - cap, origin + cap
+    return (
+        np.where(origin - low > cap, np.nextafter(low, origin), low),
+        np.where(high - origin > cap, np.nextafter(high, origin), high),
+    )
 
 
 @dataclass(frozen=True)
@@ -39,10 +70,29 @@ class JointLimits:
         q = np.asarray(q)
         if q.shape[-1:] != (14,) or not np.isfinite(q).all():
             raise ValueError("Expected finite left/right 14 joint angles")
-        if np.any(q < self.lower - tolerance) or np.any(q > self.upper + tolerance):
-            raise ValueError("Hard joint limit")
-        if check_soft and self.margin > 0 and (np.any(q < self.lower + self.margin) or np.any(q > self.upper - self.margin)):
-            raise ValueError("Soft joint limit")
+        low_hard = self.lower - tolerance
+        high_hard = self.upper + tolerance
+        hard_excess = np.maximum(low_hard - q, q - high_hard)
+        if np.any(hard_excess > 0):
+            idx = np.unravel_index(int(np.argmax(hard_excess)), hard_excess.shape)
+            j = idx[-1]
+            step_part = f"step={idx[0]}, " if q.ndim > 1 else ""
+            raise ValueError(
+                f"Hard joint limit ({step_part}joint={j} [{JOINT_NAMES[j]}], "
+                f"value={float(q[idx]):.4f} rad, limit=[{float(low_hard[j]):.4f}, {float(high_hard[j]):.4f}] rad)"
+            )
+        if check_soft and self.margin > 0:
+            low_soft = self.lower + self.margin
+            high_soft = self.upper - self.margin
+            soft_excess = np.maximum(low_soft - q, q - high_soft)
+            if np.any(soft_excess > 0):
+                idx = np.unravel_index(int(np.argmax(soft_excess)), soft_excess.shape)
+                j = idx[-1]
+                step_part = f"step={idx[0]}, " if q.ndim > 1 else ""
+                raise ValueError(
+                    f"Soft joint limit ({step_part}joint={j} [{JOINT_NAMES[j]}], "
+                    f"value={float(q[idx]):.4f} rad, limit=[{float(low_soft[j]):.4f}, {float(high_soft[j]):.4f}] rad)"
+                )
 
     def clip(self, q):
         return np.clip(np.asarray(q, dtype=np.float64), self.lower + self.margin, self.upper - self.margin)
@@ -51,15 +101,17 @@ class JointLimits:
 @dataclass
 class JointGuard:
     limits: JointLimits
-    max_joint_vel_rad_s: float = 4.0
-    max_step_rad: float = 0.10
-    max_takeoff_dev_rad: float = 0.25
-    max_tracking_error_rad: float = 0.35
-    max_command_dev_rad: float = 0.30
+    max_joint_vel_rad_s: float = 7.0
+    max_step_rad: float = 0.15
+    max_takeoff_dev_rad: float = 0.50
+    max_tracking_error_rad: float = 0.50
+    max_command_dev_rad: float = 0.45
     clip_to_limits: bool = True
     hard_limit_tolerance: float = 0.05
     measured_limit_tolerance: float = 0.02
-    _last_clip_warn: float = 0.0
+    strict_guards: bool = False
+    _last_clip_warn: float = -np.inf
+    _last_slew_warn: float = -np.inf
 
     def __post_init__(self):
         for v in (
@@ -80,18 +132,65 @@ class JointGuard:
         if not self.clip_to_limits:
             return arr
         q = joints(arr)
-        # Wildly out-of-range predictions still hard-fail; mild boundary touches clip like ROS2.
-        self.limits.check(q, tolerance=self.hard_limit_tolerance, check_soft=False)
+        if self.strict_guards:
+            self.limits.check(q, tolerance=self.hard_limit_tolerance, check_soft=False)
         clipped = self.limits.clip(q)
-        if not np.allclose(clipped, q, atol=1e-12):
-            now = time.monotonic()
-            if now - self._last_clip_warn >= 2.0:
-                self._last_clip_warn = now
-                max_over = float(np.max(np.abs(q - clipped)))
-                LOGGER.warning("Joint command clipped to arm_config.yml limits (max overshoot=%.4f rad)", max_over)
+        if self.strict_guards and np.allclose(clipped, q, atol=1e-12):
+            return arr
+        if np.any(clipped != q):
+            excess = np.abs(q - clipped)
+            i, j = np.unravel_index(excess.argmax(), excess.shape)
+            if excess[i, j] > 1e-12:
+                now = time.monotonic()
+                if now - self._last_clip_warn >= 2.0:
+                    self._last_clip_warn = now
+                    LOGGER.warning(
+                        "Joint command clipped to arm_config.yml limits (%s, max overshoot=%.4f rad)",
+                        JOINT_NAMES[j],
+                        excess[i, j],
+                    )
             arr[:, :7] = clipped[:, :7]
             arr[:, 8:15] = clipped[:, 7:]
         return arr
+
+    def _limit_slew(self, arr, q, previous, measured, step_cap, feedback_cap):
+        limited = q.copy()
+        for i in range(len(q)):
+            origin = previous if i == 0 else limited[i - 1]
+            low, high = _delta_bounds(origin, step_cap)
+            if i == 0:
+                feedback_low, feedback_high = _delta_bounds(measured, feedback_cap)
+                low = np.maximum(np.maximum(low, feedback_low), self.limits.lower + self.limits.margin)
+                high = np.minimum(np.minimum(high, feedback_high), self.limits.upper - self.limits.margin)
+                if np.any(low > high):
+                    j = int(np.argmax(low - high))
+                    raise ValueError(
+                        f"No target satisfies joint step, position and feedback limits for {JOINT_NAMES[j]}"
+                    )
+            limited[i] = np.clip(q[i], low, high)
+
+        excess = np.abs(q - limited)
+        i, j = np.unravel_index(excess.argmax(), excess.shape)
+        if excess[i, j] > 1e-10:
+            now = time.monotonic()
+            if now - self._last_slew_warn >= 2.0:
+                self._last_slew_warn = now
+                origin = previous if i == 0 else limited[i - 1]
+                delta, cap = abs(q[i, j] - origin[j]), step_cap[j]
+                if i == 0 and abs(q[0, j] - measured[j]) - feedback_cap > delta - cap:
+                    delta, cap = abs(q[0, j] - measured[j]), feedback_cap
+                LOGGER.warning(
+                    "Joint command slew clipped (%s, requested delta=%.4f rad, limit=%.4f rad)",
+                    JOINT_NAMES[j],
+                    delta,
+                    cap,
+                )
+        arr[:, :7], arr[:, 8:15] = limited[:, :7], limited[:, 7:]
+        return arr
+
+    def check_takeoff(self, deviation):
+        if np.any(deviation > self.max_takeoff_dev_rad):
+            raise ValueError(_fmt_joint_dev("Takeoff deviation", deviation, self.max_takeoff_dev_rad))
 
     def preflight(self, actions, *, measured, previous, dt, chassis=False, takeoff=True):
         if not 0 < dt < np.inf:
@@ -105,26 +204,38 @@ class JointGuard:
         self.limits.check(measured, tolerance=self.measured_limit_tolerance, check_soft=False)
         self.limits.check(previous, tolerance=self.measured_limit_tolerance, check_soft=False)
         self.limits.check(q)
-        if np.any(np.abs(previous - measured) > self.max_tracking_error_rad):
-            raise ValueError("Measured tracking deviation")
-        if takeoff and np.any(np.abs(q[0] - measured) > self.max_takeoff_dev_rad):
-            raise ValueError("Takeoff deviation")
-        if not takeoff and np.any(np.abs(q[0] - measured) > self.max_command_dev_rad):
-            raise ValueError("Command-to-feedback deviation")
-        if np.any(np.abs(q[0] - measured) > self.max_tracking_error_rad):
-            raise ValueError("Target tracking deviation")
+        prev_dev = np.abs(previous - measured)
+        if np.any(prev_dev > self.max_tracking_error_rad):
+            raise ValueError(_fmt_joint_dev("Measured tracking deviation", prev_dev, self.max_tracking_error_rad))
+        first_dev = np.abs(q[0] - measured)
+        if takeoff:
+            self.check_takeoff(first_dev)
+        if not self.strict_guards:
+            step_cap = np.minimum(self.max_step_rad, np.minimum(self.limits.velocity, self.max_joint_vel_rad_s) * dt)
+            command_cap = self.max_takeoff_dev_rad if takeoff else self.max_command_dev_rad
+            return self._limit_slew(
+                arr, q, previous, measured, step_cap, min(self.max_tracking_error_rad, command_cap)
+            )
+        if not takeoff and np.any(first_dev > self.max_command_dev_rad):
+            raise ValueError(_fmt_joint_dev("Command-to-feedback deviation", first_dev, self.max_command_dev_rad))
+        if np.any(first_dev > self.max_tracking_error_rad):
+            raise ValueError(_fmt_joint_dev("Target tracking deviation", first_dev, self.max_tracking_error_rad))
         delta = np.abs(np.diff(np.vstack((previous, q)), axis=0))
         if np.any(delta > self.max_step_rad + 1e-10):
             idx = np.unravel_index(int(np.argmax(delta)), delta.shape)
+            j = idx[1]
             raise ValueError(
-                f"Joint step limit (step={idx[0]}, joint={idx[1]}, delta={delta[idx]:.4f} > {self.max_step_rad:.4f} rad)"
+                f"Joint step limit (step={idx[0]}, joint={j} [{JOINT_NAMES[j]}], "
+                f"delta={delta[idx]:.4f} > {self.max_step_rad:.4f} rad)"
             )
         vel_cap = np.minimum(self.limits.velocity, self.max_joint_vel_rad_s) * dt
         if np.any(delta > vel_cap + 1e-10):
             excess = delta - vel_cap
             idx = np.unravel_index(int(np.argmax(excess)), excess.shape)
+            j = idx[1]
             raise ValueError(
-                f"Joint velocity limit (step={idx[0]}, joint={idx[1]}, delta={delta[idx]:.4f} > {vel_cap[idx[1]]:.4f} rad)"
+                f"Joint velocity limit (step={idx[0]}, joint={j} [{JOINT_NAMES[j]}], "
+                f"delta={delta[idx]:.4f} > {vel_cap[j]:.4f} rad)"
             )
         return arr
 

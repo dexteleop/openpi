@@ -51,7 +51,7 @@ class Args(SDKConfig):
     """Policy server WebSocket port."""
 
     ws_connect_timeout: float = 30.0
-    ws_request_timeout: float = 60.0
+    ws_request_timeout: float = 120.0
 
     prompt: str = "perform the manipulation task"
     """Language instruction passed to the policy."""

@@ -127,8 +127,7 @@ Then run live execution with `--publish` (add `--rtc` when the server uses `--rt
 uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/main.py \
     --address <ROBOT_IP> --pki-dir <PKI_DIR> \
     --remote-host <SERVER_IP> --remote-port 8000 \
-    --prompt "pick up the block" --publish \
-    --max-joint-vel 0.6 --max-step-rad 0.04
+    --prompt "pick up the block" --publish
 ```
 
 Press `Ctrl+C` at any time for a clean zero-velocity hold and safe release.
@@ -138,8 +137,12 @@ Press `Ctrl+C` at any time for a clean zero-velocity hold and safe release.
 | `--publish` / `--no-publish` | `False` | Enable live robot motion (read-only by default) |
 | `--control-frequency` | `45.0` | Policy control rate in Hz (interpolated at 200 Hz) |
 | `--open-loop-horizon` | `10` | Steps executed per chunk when `--rtc` is off |
-| `--max-joint-vel` | `4.0` | Per-joint velocity cap in rad/s (start conservatively, e.g. `0.6`) |
-| `--max-step-rad` | `0.1` | Per-tick step cap in rad (start conservatively, e.g. `0.04`) |
+| `--smooth-takeoff` / `--no-smooth-takeoff` | `True` | Ramp smoothly from hold pose to the first policy target before playback |
+| `--takeoff-ramp-vel` | `1.0` | Max joint speed in rad/s during smooth takeoff ramp |
+| `--max-joint-vel` | `7.0` | Per-joint velocity cap in rad/s |
+| `--max-step-rad` | `0.15` | Per-tick step cap in rad |
+| `--strict-guards` | `False` | Use legacy fail-fast checks. By default, joint and chassis commands are clipped and excess receive skew between fresh samples is logged. |
+| `--ws-request-timeout` | `120.0` | Policy server WebSocket request timeout in seconds |
 | `--enable-chassis` | `False` | Enable 19D simultaneous arm + gripper + chassis control |
 | `--chassis-limits` | `0.1 0.1 0.2` | Max chassis speeds `[right (m/s), forward (m/s), ccw (rad/s)]` |
 | `--video-decoder` | `auto` | Video decoder backend: `auto`, `hevc_cuvid` (GPU), or `hevc` (CPU) |

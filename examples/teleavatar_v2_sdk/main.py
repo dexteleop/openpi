@@ -2,12 +2,14 @@
 
 import contextlib
 import dataclasses
-import functools
+import logging
 import math
 from pathlib import Path
 import sys
 import time
 import traceback
+
+import numpy as np
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -16,13 +18,18 @@ from examples.teleavatar_v2_ee.shutdown import handle_sigterm
 from examples.teleavatar_v2_sdk.lib.contract import validate_chunk
 from examples.teleavatar_v2_sdk.lib.contract import validate_metadata
 from examples.teleavatar_v2_sdk.lib.joint_safety import blend_joint_chunk_start
+from examples.teleavatar_v2_sdk.lib.joint_safety import joints
 from examples.teleavatar_v2_sdk.lib.perf_recorder import PerfRecorder
 from examples.teleavatar_v2_sdk.lib.perf_recorder import compute_report
 from examples.teleavatar_v2_sdk.lib.perf_recorder import format_report
 from examples.teleavatar_v2_sdk.lib.perf_recorder import load_trace
 from examples.teleavatar_v2_sdk.lib.perf_recorder import plot_trace
 from examples.teleavatar_v2_sdk.lib.sdk_interface import JointSDKConfig
+from examples.teleavatar_v2_sdk.lib.sdk_interface import Phase
 from examples.teleavatar_v2_sdk.lib.sdk_interface import TeleavatarV2JointSDKInterface
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass
@@ -39,7 +46,9 @@ class Args(JointSDKConfig):
     remote_host: str = "127.0.0.1"
     remote_port: int = 8000
     ws_connect_timeout: float = 30.0
-    ws_request_timeout: float = 10.0
+    ws_request_timeout: float = 120.0
+    smooth_takeoff: bool = True
+    takeoff_ramp_vel: float = 1.0
     prompt: str = "perform the manipulation task"
     open_loop_horizon: int = 10
     chunk_blend_steps: int = 4
@@ -52,11 +61,17 @@ class Args(JointSDKConfig):
     rtc_max_wait_s: float = 2.0
     max_steps: int = 0
 
+    def validate(self):
+        super().validate()
+        if not 0 < self.takeoff_ramp_vel < math.inf:
+            raise ValueError("Invalid takeoff ramp velocity")
+
 
 class CheckedPolicy:
     def __init__(self, client, args, metadata, recorder=None):
         self.client = client
         self.args = args
+        self.rtt_ms = 0.0
         self.horizon = metadata.get("action_horizon")
         self.recorder = recorder
 
@@ -64,7 +79,11 @@ class CheckedPolicy:
         t0 = time.monotonic()
         result = self.client.infer(observation)
         t1 = time.monotonic()
-        actions = validate_chunk(result["actions"], chassis=self.args.enable_chassis)
+        self.rtt_ms = (t1 - t0) * 1000
+        actions = validate_chunk(
+            result["actions"], chassis=self.args.enable_chassis,
+            horizon=None if self.args.rtc else self.args.open_loop_horizon,
+        )
         if self.args.rtc or "rtc/action_horizon" in result:
             declared = result.get("rtc/action_horizon")
             if type(declared) is not int or declared != len(actions):
@@ -91,7 +110,7 @@ class CheckedPolicy:
                 if src in result:
                     resp_meta[dst] = result[src]
             self.recorder.record_infer(
-                client_rtt_ms=(t1 - t0) * 1000.0,
+                client_rtt_ms=self.rtt_ms,
                 validate_ms=(t2 - t1) * 1000.0,
                 server_timing=result.get("server_timing"),
                 policy_timing=result.get("policy_timing"),
@@ -162,14 +181,23 @@ class DeploymentSession:
 
     def __exit__(self, _kind, primary, _traceback):
         reports, errors = self.close()
-        print("StopReport", reports)
         if self.rollout is not None:
             try:
-                self.rollout.finish_session(reports, disconnected=not errors)
+                interface_report = reports.get("interface")
+                disconnected = bool(
+                    isinstance(interface_report, dict)
+                    and interface_report.get("complete")
+                    and self.transport is None
+                )
+                if disconnected and self.rollout.owns_raw:
+                    LOGGER.info("Finalizing rollout...")
+                self.rollout.finish_session(reports, disconnected=disconnected)
             except Exception as exc:
                 errors.append(exc)
                 print(f"Rollout export failed at {self.rollout.raw}: {exc}")
                 traceback.print_exc()
+        if primary is not None or errors:
+            print("StopReport", reports)
         if self.perf_finalize is not None:
             self.perf_finalize(reports)
             self.perf_finalize = None
@@ -185,6 +213,115 @@ class DeploymentSession:
         return False
 
 
+class OpenLoopBroker:
+    def __init__(self, policy, interface, horizon, blend_steps):
+        self.policy = policy
+        self.interface = interface
+        self.horizon = horizon
+        self.blend_steps = blend_steps
+        self.reset()
+
+    def reset(self):
+        self.chunk = self.stamps = ()
+        self.cursor = 0
+
+    def close(self):
+        self.policy.close()
+
+    def infer(self, supplier):
+        preflight_ms = 0.0
+        if self.cursor == len(self.chunk):
+            obs = supplier()
+            stamp = obs.pop("_ee_observed_at")
+            actions = self.policy.infer(obs)["actions"].copy()
+            entered = time.monotonic()
+            previous = self.chunk[-1].copy() if self.cursor else None
+            if previous is not None and self.interface.config.publish:
+                q = self.interface.robot.last_command()
+                previous[:7], previous[8:15] = q[:7], q[7:]
+            chunk = blend_joint_chunk_start(previous, actions[:self.horizon], self.blend_steps)
+            actions[:len(chunk)] = chunk
+            self.chunk = self.interface.preflight(actions)[:self.horizon]
+            stamps = np.full(len(chunk), stamp)
+            if previous is not None and len(chunk) > 1 and self.blend_steps:
+                mixed = max(1, min(len(chunk), self.blend_steps) - 1)
+                stamps[:mixed] = min(stamp, self.stamps[-1])
+            self.stamps, self.cursor = stamps, 0
+            preflight_ms = (time.monotonic() - entered) * 1000
+        i = self.cursor
+        self.cursor += 1
+        return {"actions": self.chunk[i], "rtc/observed_at": self.stamps[i], "preflight_ms": preflight_ms}
+
+
+def ramp_to_pose(args, interface, target_action):
+    target = interface.guard.sanitize_chunk(target_action[None], chassis=args.enable_chassis)[0]
+    target_q = joints(target)
+    interface.guard.limits.check(target_q)
+    start = np.asarray(interface.robot.last_command())
+    delta = target_q - start
+    if args.strict_guards:
+        interface.guard.check_takeoff(np.abs(delta))
+    period = 1 / args.control_frequency
+    eff_vel = min(args.takeoff_ramp_vel, args.takeoff_max_vel or math.inf, args.max_joint_vel)
+    step_cap = 0.95 * np.minimum(args.max_step_rad, np.minimum(interface.guard.limits.velocity, eff_vel) * period)
+    n = math.ceil(np.max(np.abs(delta) / step_cap))
+    if n == 0 and not target[[7, 15]].any():
+        LOGGER.info("At takeoff pose")
+        return None
+    n = max(1, n)
+    wp = np.zeros_like(target)
+    deadline = last = None
+    for step in range(1, n + 1):
+        wait_tick(deadline)
+        alpha = step / n
+        q = start + alpha * delta
+        wp[:7], wp[8:15], wp[[7, 15]] = q[:7], q[7:], alpha * target[[7, 15]]
+        _, _, observed = interface.measured()
+        last = interface.submit(wp, observed, not_before=None if last is None else last + 0.8 * period)
+        deadline = _next_deadline(deadline, period, last)
+    interface.wait_for_last_target()
+    LOGGER.info("Smooth takeoff complete (%d steps, %.3f rad)", n, np.max(np.abs(delta)))
+    return last
+
+
+def _make_broker(args, interface, policy, meta):
+    if not args.rtc:
+        if meta.get("action_horizon", args.open_loop_horizon) < args.open_loop_horizon:
+            raise ValueError("Open-loop horizon exceeds server action_horizon")
+        return OpenLoopBroker(policy, interface, args.open_loop_horizon, args.chunk_blend_steps)
+
+    from openpi_client.rtc import RTCActionBroker
+    from openpi_client.rtc import RTCBrokerConfig
+
+    horizon = meta.get("action_horizon")
+    if horizon is not None:
+        if args.rtc_inference_delay is not None and not 0 <= args.rtc_inference_delay < horizon:
+            raise ValueError("RTC inference delay must leave a free action")
+        if (
+            args.rtc_execution_horizon is not None
+            and not (args.rtc_inference_delay or 0) < args.rtc_execution_horizon <= horizon
+        ):
+            raise ValueError("RTC execution horizon outside handshake bounds")
+    config = RTCBrokerConfig(
+        control_frequency=args.control_frequency,
+        warmup_steps=args.rtc_warmup_steps,
+        calibration_steps=args.rtc_calibration_steps,
+        inference_delay=args.rtc_inference_delay,
+        execution_horizon=args.rtc_execution_horizon,
+        max_wait_s=args.rtc_max_wait_s,
+        blend_steps=args.rtc_blend_steps,
+        max_observation_age_s=args.sensor_timeout,
+        rtc_training_max_delay=meta.get("rtc_training_max_delay", 0),
+    )
+    return RTCActionBroker(
+        policy,
+        config,
+        chunk_validator=lambda actions: (
+            interface.preflight(actions) if not args.publish or interface.phase != Phase.READ_ONLY else None
+        ),
+    )
+
+
 def run_policy(args, interface, client):
     with DeploymentSession(interface) as session:
         session.arm_rollout(args)
@@ -195,9 +332,8 @@ def _play(args, session, client):
     interface = session.interface
     session.transport = client
     rollout = session.rollout
-    broker = None
     meta = client.get_server_metadata()
-    print("Policy metadata", meta)
+    LOGGER.debug("Policy metadata %s", meta)
     validate_metadata(
         meta,
         publish=args.publish,
@@ -207,163 +343,84 @@ def _play(args, session, client):
         strict=args.strict_contract,
     )
     recorder = None
-    if getattr(args, "perf_trace", ""):
+    if args.perf_trace:
         recorder = PerfRecorder(
             args.perf_trace,
             metadata={
-                "address": args.address,
-                "remote_host": args.remote_host,
-                "remote_port": args.remote_port,
-                "publish": args.publish,
-                "rtc": args.rtc,
-                "control_frequency": args.control_frequency,
-                "open_loop_horizon": args.open_loop_horizon,
-                "chunk_blend_steps": args.chunk_blend_steps,
-                "rtc_blend_steps": args.rtc_blend_steps,
-                "video_decoder": args.video_decoder,
-                "video_queue": args.video_queue,
-                "max_steps": args.max_steps,
-                "prompt": args.prompt,
+                **{key: getattr(args, key) for key in (
+                    "address", "remote_host", "remote_port", "publish", "rtc", "control_frequency",
+                    "open_loop_horizon", "chunk_blend_steps", "rtc_blend_steps", "video_decoder",
+                    "video_queue", "max_steps", "prompt",
+                )},
                 "server_metadata": meta,
             },
         )
         recorder.start_periodic_sampler(interface)
     policy = CheckedPolicy(client, args, meta, recorder=recorder)
-    if args.rtc:
-        from openpi_client.rtc import RTCActionBroker
-        from openpi_client.rtc import RTCBrokerConfig
+    broker = _make_broker(args, interface, policy, meta)
+    session.transport = broker
 
-        horizon = meta.get("action_horizon")
-        if horizon is not None:
-            if args.rtc_inference_delay is not None and not 0 <= args.rtc_inference_delay < horizon:
-                raise ValueError("RTC inference delay must leave a free action")
-            if (
-                args.rtc_execution_horizon is not None
-                and not (args.rtc_inference_delay or 0) < args.rtc_execution_horizon <= horizon
-            ):
-                raise ValueError("RTC execution horizon outside handshake bounds")
-        config = RTCBrokerConfig(
-            control_frequency=args.control_frequency,
-            warmup_steps=args.rtc_warmup_steps,
-            calibration_steps=args.rtc_calibration_steps,
-            inference_delay=args.rtc_inference_delay,
-            execution_horizon=args.rtc_execution_horizon,
-            max_wait_s=args.rtc_max_wait_s,
-            blend_steps=args.rtc_blend_steps,
-            max_observation_age_s=args.sensor_timeout,
-            rtc_training_max_delay=meta.get("rtc_training_max_delay", 0),
-        )
-        broker = RTCActionBroker(policy, config, chunk_validator=interface.preflight)
-    elif meta.get("action_horizon", args.open_loop_horizon) < args.open_loop_horizon:
-        raise ValueError("Open-loop horizon exceeds server action_horizon")
-    raw_supplier = functools.partial(interface.get_policy_observation, args.prompt)
-    if recorder is None:
-        supplier = raw_supplier
-    else:
-
-        def supplier():
-            obs = raw_supplier()
-            if interface.last_obs_metrics is not None:
-                recorder.record_obs(interface.last_obs_metrics)
-            return obs
+    def supplier():
+        obs = interface.get_policy_observation(args.prompt)
+        if recorder is not None and interface.last_obs_metrics is not None:
+            recorder.record_obs(interface.last_obs_metrics)
+        return obs
 
     count = 0
+    period = 1 / args.control_frequency
+    mode = "rtc" if args.rtc else "open_loop"
     started_playback = time.monotonic()
+    last = None
     try:
-        if broker is not None:
-            session.transport = broker
-            if args.publish:
-                broker.infer(supplier)
-                broker.reset()  # Discard all rows, retain measured delay and execution horizon.
+        if args.publish:
+            if args.rtc:
+                target = broker.infer(supplier)["actions"]
+                broker.reset()
+            else:
+                obs = supplier()
+                obs.pop("_ee_observed_at")
+                target = policy.infer(obs)["actions"][0]
+            LOGGER.info("Policy warmup complete (RTT %.1f ms)", policy.rtt_ms)
+            interface.enable_output()
+        if args.publish and args.smooth_takeoff:
+            last = ramp_to_pose(args, interface, target)
+        else:
+            LOGGER.info("Smooth takeoff skipped")
         if rollout is not None:
             rollout.start_live(meta)
-        if args.publish:
-            interface.enable_output()
         if recorder is not None:
             recorder.set_live_playback(active=True)
-        period = 1 / args.control_frequency
-        deadline = previous = previous_stamp = earliest_submit = prev_submit = None
-        started_playback = time.monotonic()
+        started_playback = heartbeat = time.monotonic()
+        deadline = None if last is None else last + period
         while not args.max_steps or count < args.max_steps:
-            if broker is not None:
-                woke = wait_tick(deadline)
-                jitter_ms = None if deadline is None else (woke - deadline) * 1000.0
-                t_b0 = time.monotonic()
-                result = broker.infer(supplier)
-                t_b1 = time.monotonic()
-                submitted = interface.submit(result["actions"], result["rtc/observed_at"], not_before=earliest_submit)
-                count += 1
-                if rollout is not None:
-                    rollout.record_step(count - 1, "rtc", interface.last_submit_context)
-                t_s1 = time.monotonic()
-                if recorder is not None:
-                    recorder.record_step(
-                        step=count - 1,
-                        period_ms=None if prev_submit is None else (submitted - prev_submit) * 1000.0,
-                        jitter_ms=jitter_ms,
-                        broker_ms=(t_b1 - t_b0) * 1000.0,
-                        preflight_ms=0.0,
-                        submit_ms=(t_s1 - t_b1) * 1000.0,
-                        control_ms=(t_s1 - t_b0) * 1000.0,
-                        obs_to_submit_ms=(submitted - result["rtc/observed_at"]) * 1000.0,
-                        mode="rtc",
-                    )
-                prev_submit = submitted
-                earliest_submit = submitted + 0.8 * period
-                deadline = _next_deadline(deadline, period, submitted)
-                continue
-            obs = supplier()
-            stamp = obs.pop("_ee_observed_at")
-            chunk = validate_chunk(
-                policy.infer(obs)["actions"], chassis=args.enable_chassis, horizon=args.open_loop_horizon
-            )
-            full_chunk = chunk.copy()
-            chunk = full_chunk[: args.open_loop_horizon]
-            if previous is not None and args.publish:
-                q = interface.robot.last_command()
-                previous[:7], previous[8:15] = q[:7], q[7:]
-            t_pf0 = time.monotonic()
-            chunk = blend_joint_chunk_start(previous, chunk, args.chunk_blend_steps)
-            full_chunk[: len(chunk)] = chunk
-            interface.preflight(full_chunk)
-            preflight_ms = (time.monotonic() - t_pf0) * 1000.0
-            mixed = min(len(chunk), args.chunk_blend_steps) if previous is not None and len(chunk) > 1 else 0
-            anchor_stamp = previous_stamp
-            for i, action in enumerate(chunk):
-                woke = wait_tick(deadline)
-                jitter_ms = None if deadline is None else (woke - deadline) * 1000.0
-                effective = min(stamp, anchor_stamp) if i < max(1, mixed - 1) and mixed else stamp
-                t_s0 = time.monotonic()
-                submitted = interface.submit(action, effective, not_before=earliest_submit)
-                count += 1
-                if rollout is not None:
-                    rollout.record_step(count - 1, "open_loop", interface.last_submit_context)
-                t_s1 = time.monotonic()
-                if recorder is not None:
-                    step_pf = preflight_ms if i == 0 else 0.0
-                    recorder.record_step(
-                        step=count - 1,
-                        period_ms=None if prev_submit is None else (submitted - prev_submit) * 1000.0,
-                        jitter_ms=jitter_ms,
-                        broker_ms=0.0,
-                        preflight_ms=step_pf,
-                        submit_ms=(t_s1 - t_s0) * 1000.0,
-                        control_ms=(t_s1 - t_s0) * 1000.0 + step_pf,
-                        obs_to_submit_ms=(submitted - effective) * 1000.0,
-                        mode="open_loop",
-                    )
-                prev_submit = submitted
-                previous, previous_stamp = action.copy(), effective
-                earliest_submit = submitted + 0.8 * period
-                deadline = _next_deadline(deadline, period, submitted)
-                if args.max_steps and count >= args.max_steps:
-                    break
+            woke = wait_tick(deadline)
+            result = broker.infer(supplier)
+            ready = time.monotonic()
+            stamp = result["rtc/observed_at"]
+            earliest = None if last is None else last + 0.8 * period
+            submitted = interface.submit(result["actions"], stamp, not_before=earliest)
+            count += 1
+            if rollout is not None:
+                rollout.record_step(count - 1, mode, interface.last_submit_context)
+            if recorder is not None:
+                submit_ms = (time.monotonic() - ready) * 1000
+                preflight_ms = result.get("preflight_ms", 0.0)
+                broker_ms = (ready - woke) * 1000 if args.rtc else 0.0
+                recorder.record_step(
+                    step=count - 1, mode=mode, period_ms=None if last is None else (submitted - last) * 1000,
+                    jitter_ms=None if deadline is None else (woke - deadline) * 1000, preflight_ms=preflight_ms,
+                    broker_ms=broker_ms, submit_ms=submit_ms,
+                    control_ms=submit_ms + broker_ms + preflight_ms, obs_to_submit_ms=(submitted - stamp) * 1000,
+                )
+            if submitted - heartbeat >= 2.0:
+                LOGGER.info("Step %d | %.1f Hz | RTT %.1f ms", count, count / (submitted - started_playback), policy.rtt_ms)
+                heartbeat = submitted
+            last, deadline = submitted, _next_deadline(deadline, period, submitted)
         interface.wait_for_last_target()
-        print(
-            "Playback",
-            {"steps": count, "elapsed_s": time.monotonic() - started_playback, "first_action": interface.first_action},
-        )
+    except KeyboardInterrupt:
+        pass
     finally:
+        LOGGER.info("Playback %d steps in %.2f s", count, time.monotonic() - started_playback)
         if rollout is not None:
             try:
                 interface.disable_output()
@@ -393,7 +450,7 @@ def _play(args, session, client):
                     report = compute_report(trace_data)
                     print(format_report(report))
                     print(f"Perf trace saved to: {args.perf_trace}")
-                    if getattr(args, "perf_plot", ""):
+                    if args.perf_plot:
                         out_png = plot_trace(trace_data, report, args.perf_plot)
                         print(f"Perf plot saved to: {out_png}")
                 except Exception as exc:
@@ -433,13 +490,17 @@ def main(args):
     ):
         raise ValueError("Invalid RTC timing parameters")
     interface = TeleavatarV2JointSDKInterface(args)
-    with DeploymentSession(interface) as session:
+    with DeploymentSession(interface) as session, contextlib.suppress(KeyboardInterrupt):
         session.arm_rollout(args)
         if args.packet_trace:
             interface.video.trace_path = args.packet_trace
         interface.connect()
+        LOGGER.info("Connected to robot %s", args.address)
         if not args.observe_only:
-            interface.wait_for_initial_data()
+            state = interface.wait_for_initial_data()
+            LOGGER.info("Sensors ready (seq=%s)", state["seq"])
+            if args.publish and state["authority_active"] != 1:
+                LOGGER.warning("Control authority is not active on robot (still held by VR?); commands may be ignored")
         if args.hold_only:
             interface.enable_output()
             end = time.monotonic() + 0.25
@@ -468,5 +529,7 @@ def main(args):
 if __name__ == "__main__":
     import tyro
 
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S")
+    logging.getLogger("openpi_client.rtc").setLevel(logging.WARNING)
     with handle_sigterm():
         main(tyro.cli(Args))

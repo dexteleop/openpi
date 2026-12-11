@@ -34,6 +34,10 @@ std::shared_ptr<TaliteClient::Core> sink;
 bool retired = false;
 constexpr std::array<talite_side, 2> sides{talite_side_left, talite_side_right};
 constexpr auto both_ee = TALITE_STATE_SRC_LEFT_EE | TALITE_STATE_SRC_RIGHT_EE;
+bool fresh_joint(const talite_state& s, talite_side side) {
+    const auto& joint = s.arm[side].joint;
+    return (s.fresh_mask & (64u << side)) && joint.fresh && joint.dof == 7;
+}
 constexpr uint64_t required_endpoint_ticks = 3; // First endpoint and two complete repeats.
 void positive(double v, const char* name) {
     require(std::isfinite(v) && v>0, name);
@@ -185,11 +189,14 @@ struct TaliteClient::Core {
     SessionInfo session;
     LinkStats link;
     double first_hold_observed_at = 0;
+    double last_joint_hold_sample = 0;
     uint64_t last_sample_time_us = 0;
     double sample_time_progress_mono = 0;
     // S100's 45 Hz FK node can transiently clear fresh_mask bits 0/1 for a single 50 Hz 0x33 frame.
     // Cache the latest fresh EE poses and only latch "Stale EE feedback" after sensor_timeout.
     std::optional<Poses> last_fresh_ee;
+    std::array<std::optional<talite_arm_joint_state>, 2> last_fresh_joint;
+    std::array<double, 2> last_joint_fresh_mono{0, 0};
     double last_ee_fresh_mono = 0, last_chassis_fresh_mono = 0, last_lift_fresh_mono = 0;
     std::deque<Frame> frames;
     VideoQueueStats queue;
@@ -343,6 +350,8 @@ struct TaliteClient::Core {
             last_sample_time_us = 0;
             last_fresh_ee.reset();
             last_ee_fresh_mono = 0;
+            last_fresh_joint = {};
+            last_joint_fresh_mono = {};
         }
         if (cfg.publish && (active || s.sample_time_us) && s.sample_time_us < last_sample_time_us)
             latch("Robot sample clock regressed");
@@ -397,6 +406,12 @@ struct TaliteClient::Core {
         }
         if (s.fresh_mask & TALITE_STATE_SRC_CHASSIS) last_chassis_fresh_mono = snapshot.recv;
         if (s.fresh_mask & TALITE_STATE_SRC_LIFT) last_lift_fresh_mono = snapshot.recv;
+        for (auto side : sides) {
+            if (fresh_joint(s, side)) {
+                last_fresh_joint[side] = s.arm[side].joint;
+                last_joint_fresh_mono[side] = snapshot.recv;
+            }
+        }
         const bool fresh_bimanual_ee = (s.fresh_mask & both_ee) == both_ee;
         if (cfg.ee_only && fresh_bimanual_ee) {
             try {
@@ -422,6 +437,7 @@ struct TaliteClient::Core {
         if (active && !cfg.base_lift_only && !report.local_latched) {
             try {
                 const bool authority = confirmed || stable_authority > 0;
+                bool new_hold_sample = true;
                 bool held = report.first_hold_sent && snapshot.recv > first_hold_observed_at &&
                                   s.seq > hold_seq && (!cfg.require_authority_flag || s.authority_active == 1);
                 if (cfg.ee_only) {
@@ -431,10 +447,16 @@ struct TaliteClient::Core {
                 } else {
                     auto measured = feedback(now, authority);
                     if (held) bounds(last, measured, last, 0);
+                    if (held && !confirmed) {
+                        // Each hold confirmation needs new measurements from both arms.
+                        new_hold_sample = std::min(last_joint_fresh_mono[0], last_joint_fresh_mono[1]) >
+                                          std::max(first_hold_observed_at, last_joint_hold_sample);
+                        if (new_hold_sample) last_joint_hold_sample = snapshot.recv;
+                    }
                 }
-                if (held) {
+                if (held && new_hold_sample) {
                     stable_authority = sequence_gap ? 1u : std::min(2u, stable_authority+1);
-                } else if (!confirmed) stable_authority = 0;
+                } else if (!confirmed && (!held || sequence_gap)) stable_authority = 0;
             } catch (const std::exception& e) { latch(e.what()); }
         }
         if (collecting_feedback) {
@@ -587,11 +609,15 @@ struct TaliteClient::Core {
     Q feedback(double now, bool authority) const {
         validate_state(now, authority);
         const auto& s = snapshot.value;
-        require((s.fresh_mask & 192) == 192, "Joint feedback unavailable");
         Q q{};
         for (auto side : sides) {
-            auto& a = s.arm[side];
-            require(a.joint.dof == 7 && a.joint.fresh, "Invalid arm feedback");
+            const auto& a = s.arm[side];
+            const auto* joint = &a.joint;
+            if (!fresh_joint(s, side)) {
+                require(last_fresh_joint[side] && last_joint_fresh_mono[side] > 0 &&
+                        now - last_joint_fresh_mono[side] <= cfg.sensor_timeout, "Joint feedback unavailable");
+                joint = &*last_fresh_joint[side];
+            }
             if (a.last_reject) {
                 throw std::runtime_error("Arm rejected target, reason=" + std::to_string(a.last_reject) +
                                          " cmd_seq=" + std::to_string(a.last_reject_cmd_seq));
@@ -599,10 +625,16 @@ struct TaliteClient::Core {
             if (s.fresh_mask&(256u<<side)) require(std::isfinite(a.tracking_error) && std::abs(a.tracking_error) <= cfg.tracking, "Tracking error");
             for (size_t j = 0; j<7; ++j) {
                 size_t i = side*7+j;
-                q[i] = a.joint.position[j];
-                require(std::isfinite(a.joint.velocity[j]) && std::isfinite(a.joint.effort[j]) &&
-                    std::isfinite(q[i]) && q[i] >= j_lower[i] - cfg.measured_limit_tolerance &&
-                    q[i] <= j_upper[i] + cfg.measured_limit_tolerance, "Invalid measured joint");
+                q[i] = joint->position[j];
+                const double lo = j_lower[i] - cfg.measured_limit_tolerance;
+                const double hi = j_upper[i] + cfg.measured_limit_tolerance;
+                if (!std::isfinite(q[i]) || q[i] < lo || q[i] > hi ||
+                    !std::isfinite(joint->velocity[j]) || !std::isfinite(joint->effort[j])) {
+                    throw std::runtime_error("Invalid measured joint (joint=" + std::to_string(i) +
+                        ", value=" + std::to_string(q[i]) + ", limit=[" + std::to_string(lo) + ", " +
+                        std::to_string(hi) + "], velocity=" + std::to_string(joint->velocity[j]) +
+                        ", effort=" + std::to_string(joint->effort[j]) + ")");
+                }
             }
         }
         return q;
@@ -1234,6 +1266,9 @@ std::vector<std::string> TaliteClient::events() {
     Lock l(p->mu);
     std::vector<std::string> out(p->messages.begin(), p->messages.end());
     p->messages.clear();
+    // Both the sensor supervisor and the control loop can read the latched cause.
+    if (!p->report.errors.empty() && (out.empty() || out.back() != p->report.errors.front()))
+        out.push_back(p->report.errors.front());
     return out;
 }
 std::optional<Frame> TaliteClient::take_video_frame(int ms) {
@@ -1357,7 +1392,7 @@ void TaliteClient::refresh_health(double remaining, VideoGeneration video, doubl
         auto end = p->health_deadline(sampled_at, remaining);
         require(end > now, "Expired sensor health");
         p->sensor_health_deadline = std::max(p->sensor_health_deadline, end);
-    } catch (...) { p->latch("Sensor health rejected"); throw; }
+    } catch (const std::exception& e) { p->latch(e.what()); throw; }
 }
 void TaliteClient::submit(uint64_t gen, const Intent& cmd, double remaining, double issued) {
     Lock l(p->mu);
@@ -1382,8 +1417,8 @@ void TaliteClient::submit(uint64_t gen, const Intent& cmd, double remaining, dou
             for (size_t i = 0; i<14; i++) require(std::abs(cmd.q[i]-q[i])<1e-5, "Pose session requires measured joint reference");
         }
         p->set_goal(cmd, now, remaining, issued);
-    } catch (...) {
-        p->latch("Motion submission rejected");
+    } catch (const std::exception& e) {
+        p->latch(e.what());
         throw;
     }
 }

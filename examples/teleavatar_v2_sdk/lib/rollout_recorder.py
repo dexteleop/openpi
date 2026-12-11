@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections import deque
 from contextlib import ExitStack
 from contextlib import contextmanager
+from contextlib import suppress
 import dataclasses
 import fcntl
 from fractions import Fraction
@@ -286,8 +287,6 @@ class RolloutRecorder:
             # Initialize Arrow's optional pandas bridge before connecting, outside live playback.
             pa.array([0])
             interface.video.packet_tap = self.on_video_packet
-            interface.accepted_submits = 0
-            interface.capture_submit = True
         except BaseException:
             self.lock.close()
             raise
@@ -325,6 +324,8 @@ class RolloutRecorder:
         self.owns_raw = True
         _write_json(self.raw / "rollout_meta.json", self.meta)
         self.interface.robot.start_feedback()
+        self.interface.accepted_submits = 0
+        self.interface.capture_submit = True
         with self.guard:
             self.meta["live_start_mono_s"] = time.monotonic()
             self.queue.put(("preroll", self.preroll))
@@ -448,8 +449,10 @@ class RolloutRecorder:
                 status="failed" if self.writer_error is not None else "stopped",
                 feedback_gaps=self.feedback_gaps,
             )
-            self.meta["link_stats"] = self.interface.robot.link_stats()
-            self.meta["video_diagnostics"] = self.interface.video.diagnostics()
+            with suppress(Exception):
+                self.meta["link_stats"] = self.interface.robot.link_stats()
+            with suppress(Exception):
+                self.meta["video_diagnostics"] = self.interface.video.diagnostics()
             _write_json(self.raw / "rollout_meta.json", self.meta)
 
     def finish_session(self, reports, *, disconnected):
@@ -470,6 +473,12 @@ class RolloutRecorder:
                     shutil.rmtree(self.raw)
                 elif disconnected:
                     self.finalize()
+                else:
+                    print(
+                        f"Rollout export skipped because session did not disconnect cleanly; "
+                        f"raw data preserved at {self.raw}. Export offline with:\n"
+                        f"  python -m examples.teleavatar_v2_sdk.lib.rollout_recorder finalize {self.root} {self.raw}"
+                    )
         finally:
             self.interface.video.packet_tap = None
             self.interface.capture_submit = False
@@ -650,17 +659,27 @@ def _packet_id(p):
     return p.get("session_epoch"), p.get("stream_generation"), p.get("seq")
 
 
+def _offline_decoder(name):
+    if name != "hevc":
+        return create_decoder(name)
+    codec = av.CodecContext.create(name, "r")
+    codec.thread_type = "AUTO"
+    codec.thread_count = 0
+    codec.open()
+    return codec
+
+
 def _decode(raw, packets, stats, video_decoder="auto"):
     """Yield the input watermark and each decoded frame's original packet index."""
     backend = "hevc_cuvid" if video_decoder == "auto" else video_decoder
     try:
-        decoder = create_decoder(backend)
+        decoder = _offline_decoder(backend)
     except (av.FFmpegError, OSError, ValueError) as exc:
         if video_decoder != "auto":
             raise
         stats["decoder_fallback"] = str(exc)
         backend = "hevc"
-        decoder = create_decoder(backend)
+        decoder = _offline_decoder(backend)
     stats["decoder"] = backend
     pending = {}
     parameter_sets = {}
@@ -690,7 +709,7 @@ def _decode(raw, packets, stats, video_decoder="auto"):
                 if _packet_id(meta) != (*_packet_id(prev)[:2], prev["seq"] + 1):
                     for idx, frame in decode(None):
                         yield i, idx, frame
-                    decoder = create_decoder(backend)
+                    decoder = _offline_decoder(backend)
                     pending.clear()
                     waiting = True
             if meta["key_frame"]:
@@ -699,7 +718,8 @@ def _decode(raw, packets, stats, video_decoder="auto"):
                 waiting = False
             if not waiting:
                 packet = av.Packet(data)
-                packet.pts = meta["timestamp_us"]
+                # A packet index stays unique when delayed frames share a robot timestamp.
+                packet.pts = i if backend == "hevc" else meta["timestamp_us"]
                 packet.time_base = Fraction(1, 1_000_000)
                 pending[packet.pts] = i
                 for idx, frame in decode(packet):
@@ -836,9 +856,9 @@ class _Encoder:
                 setattr(ctx, name, value)
         if self.codec in ("libx264", "libx265"):
             ctx.options = {"preset": "veryfast", "crf": "18"}
-            ctx.thread_count = 2
+            ctx.thread_count = 0
             if self.codec == "libx265":
-                ctx.options["x265-params"] = "pools=2:log-level=error"
+                ctx.options["x265-params"] = "log-level=error"
         ctx.open()
         return stream
 
@@ -872,6 +892,7 @@ def _transcode(raw, packets, alignment, paths, fps, codec, video_decoder):
     accumulators = {k: _VideoStats() for k in paths}
     split = {"exact": 0, "prior": 0, "nearest": 0}
     selected_packets = []
+    last_progress = time.monotonic()
     with ExitStack() as files:
         encoders = {}
         last = None
@@ -889,6 +910,10 @@ def _transcode(raw, packets, alignment, paths, fps, codec, video_decoder):
                 if i in sampled:
                     accumulators[k].add(crops[k])
                 encoder.write(crops[k], i)
+            now = time.monotonic()
+            if now - last_progress >= 2.0:
+                print(f"Finalizing rollout: {i + 1}/{length} frames ({100 * (i + 1) // length}%)", flush=True)
+                last_progress = now
         for encoder in encoders.values():
             encoder.write(None, length)
         split["encoders"] = {k: {"codec": enc.codec, "fallback": enc.reason} for k, enc in encoders.items()}

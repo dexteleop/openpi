@@ -98,7 +98,7 @@ class SDKH265VideoInterface:
         robot,
         *,
         layout_version=None,
-        sensor_timeout=1.0,
+        sensor_timeout=2.0,
         resize=False,
         image_size=224,
         video_decoder="hevc",
@@ -116,9 +116,11 @@ class SDKH265VideoInterface:
         self.clock = clock
         self.keyframes_only = keyframes_only
         self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
         self.rgb_lock = threading.Lock()
         self.stopping = threading.Event()
         self.thread = None
+        self._last_reset_reason = None
         if video_decoder not in ("hevc", "hevc_cuvid", "auto"):
             raise ValueError("Invalid video decoder")
         self.requested = video_decoder
@@ -151,6 +153,8 @@ class SDKH265VideoInterface:
 
     def stop(self, timeout=1.0):
         self.stopping.set()
+        with self.lock:
+            self.cond.notify_all()
         if self.thread:
             self.thread.join(timeout)
             if self.thread.is_alive():
@@ -164,8 +168,10 @@ class SDKH265VideoInterface:
             self.display_pts = None
             self.generation += 1
             self.latest = self.cache = None
+            self._last_reset_reason = why
             self.stats[why] += 1
             self.robot.decoder_reset(self.generation)
+            self.cond.notify_all()
         self.codec = None
         self.pending.clear()
 
@@ -195,6 +201,7 @@ class SDKH265VideoInterface:
             with self.lock:
                 self.failure_exc = exc
                 self.failure = repr(exc)
+                self.cond.notify_all()
             logging.getLogger(__name__).exception("Video decoder worker failed")
         finally:
             self._reset("decoder_exited")
@@ -213,6 +220,7 @@ class SDKH265VideoInterface:
                 self.stopping.set()
             self._reset("invalid_layout")
             return
+        self.stats["packets"] += 1
         now = self.clock()
         seq, epoch, generation = f["seq"], f["session_epoch"], f["stream_generation"]
         if self.last_packet is not None:
@@ -328,53 +336,116 @@ class SDKH265VideoInterface:
                 self.stats["unconsumed"] += 1
             self.latest = (frame, dict(meta, decoded_mono_s=now, decode_generation=self.generation), self.generation)
             self.cache = None
+            self._last_reset_reason = None
             self.stats["decoded"] += 1
             self.latencies.append(age * 1000)
             self.decode_stamps.append(now)
+            self.cond.notify_all()
 
-    def _available(self):
-        if self.failure_exc is not None:
-            raise self.failure_exc
-        if self.latest is None or self.stopping.is_set():
-            raise RuntimeError(f"No decoded image: {self.failure or 'waiting for keyframe'}")
-        frame, meta, generation = self.latest
-        if (
-            not 0 <= self.clock() - meta["recv_mono_s"] <= self.timeout
-            or meta["stream_generation"] != self.robot.queue_stats()["resets"]
-        ):
-            raise RuntimeError("Expired image or native GOP discontinuity")
-        return frame, meta, generation
-
-    def metadata(self):
-        with self.lock:
-            return self._available()[1].copy()
-
-    def images(self):
-        with self.rgb_lock:
-            with self.lock:
-                frame, meta, generation = self._available()
-                if self.cache is not None:
-                    return self.cache, meta.copy()
-            start = self.clock()
-            crops = _crop_frame_rgb(frame, VIEWS.values(), self._yuv_scratch)
-            images = {}
-            for camera, eye in VIEWS.items():
-                img = (
-                    image_tools.resize_with_pad(crops[eye], self.image_size, self.image_size)
-                    if self.resize
-                    else np.ascontiguousarray(crops[eye])
+    def _available(self, *, gop_wait_s: float = 0.0):
+        waiting_gop = False
+        wall_deadline = clock_deadline = 0.0
+        last_frame_gen = last_resets = None
+        while True:
+            if self.failure_exc is not None:
+                raise self.failure_exc
+            if self.stopping.is_set() or self.latest is None:
+                transient_gop = waiting_gop or (
+                    gop_wait_s > 0 and self._last_reset_reason == "discontinuities" and self.stats["decoded"] > 0
                 )
-                img.flags.writeable = False
-                images[camera] = img
-            with self.lock:
-                self._available()
-                if generation != self.generation or self.clock() - meta["recv_mono_s"] > self.timeout:
+                if transient_gop and not self.stopping.is_set() and not self.robot.latched():
+                    if not waiting_gop:
+                        waiting_gop = True
+                        budget = min(float(gop_wait_s), float(self.timeout))
+                        wall_deadline = time.monotonic() + budget
+                        clock_deadline = self.clock() + budget
+                    remaining = min(wall_deadline - time.monotonic(), clock_deadline - self.clock())
+                    if remaining > 0:
+                        self.cond.wait(timeout=min(remaining, 0.05))
+                        continue
+                    if last_frame_gen is not None and last_resets is not None:
+                        raise RuntimeError(
+                            f"Native GOP discontinuity (frame_gen={last_frame_gen} != queue_resets={last_resets})"
+                        )
+                raise RuntimeError(
+                    f"No decoded image: {self.failure or 'waiting for keyframe'} "
+                    f"(decoder={self.name}, packets={self.stats['packets']}, decoded={self.stats['decoded']}, "
+                    f"waiting_for_key={self.stats['waiting_for_key']})"
+                )
+            frame, meta, generation = self.latest
+            now = self.clock()
+            age = now - meta["recv_mono_s"]
+            if not 0 <= age <= self.timeout:
+                raise RuntimeError(f"Expired image (age={age:.3f}s > sensor_timeout={self.timeout:.3f}s)")
+            resets = self.robot.queue_stats()["resets"]
+            if meta["stream_generation"] != resets:
+                if gop_wait_s > 0 and not self.robot.latched():
+                    if not waiting_gop:
+                        waiting_gop = True
+                        budget = min(float(gop_wait_s), float(self.timeout))
+                        wall_deadline = time.monotonic() + budget
+                        clock_deadline = now + budget
+                    last_frame_gen, last_resets = meta["stream_generation"], resets
+                    remaining = min(wall_deadline - time.monotonic(), clock_deadline - self.clock())
+                    if remaining > 0:
+                        self.cond.wait(timeout=min(remaining, 0.05))
+                        continue
+                raise RuntimeError(
+                    f"Native GOP discontinuity (frame_gen={meta['stream_generation']} != queue_resets={resets})"
+                )
+            return frame, meta, generation
+
+    def metadata(self, *, gop_wait_s: float = 0.0):
+        with self.lock:
+            return self._available(gop_wait_s=gop_wait_s)[1].copy()
+
+    def images(self, *, gop_wait_s: float = 0.0):
+        deadline = self.clock() + gop_wait_s
+        wall_deadline = time.monotonic() + gop_wait_s
+        with self.rgb_lock:
+            while True:
+                wait_s = 0.0 if gop_wait_s <= 0 else max(0.0, min(deadline - self.clock(), wall_deadline - time.monotonic()))
+                with self.lock:
+                    frame, meta, generation = self._available(gop_wait_s=wait_s)
+                    if self.cache is not None:
+                        return self.cache, meta.copy()
+                start = self.clock()
+                crops = _crop_frame_rgb(frame, VIEWS.values(), self._yuv_scratch)
+                images = {}
+                for camera, eye in VIEWS.items():
+                    img = (
+                        image_tools.resize_with_pad(crops[eye], self.image_size, self.image_size)
+                        if self.resize
+                        else np.ascontiguousarray(crops[eye])
+                    )
+                    img.flags.writeable = False
+                    images[camera] = img
+                with self.lock:
+                    now = self.clock()
+                    if (
+                        self.failure_exc is None
+                        and not self.stopping.is_set()
+                        and self.latest is not None
+                        and generation == self.generation
+                        and 0 <= now - meta["recv_mono_s"] <= self.timeout
+                        and meta["stream_generation"] == self.robot.queue_stats()["resets"]
+                    ):
+                        self.stats["rgb_conversions"] += 1
+                        self.stats["last_rgb_ms"] = (now - start) * 1000
+                        if self.latest[0] is frame:
+                            self.cache = images
+                        return images, meta.copy()
+                    if (
+                        gop_wait_s > 0
+                        and now < deadline
+                        and time.monotonic() < wall_deadline
+                        and self.failure_exc is None
+                        and not self.stopping.is_set()
+                        and not self.robot.latched()
+                    ):
+                        continue
+                    self._available(gop_wait_s=0.0)
                     raise RuntimeError("Image expired during RGB conversion")
-                self.stats["rgb_conversions"] += 1
-                self.stats["last_rgb_ms"] = (self.clock() - start) * 1000
-                if self.latest[0] is frame:
-                    self.cache = images
-                return images, meta.copy()
 
     def diagnostics(self):
         with self.lock:

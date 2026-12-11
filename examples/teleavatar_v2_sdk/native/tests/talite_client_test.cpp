@@ -24,10 +24,11 @@ namespace {
 void expect(bool pass, const char* message) {
     if (!pass) throw std::runtime_error(message);
 }
-template <class F> void rejected(F f) {
+template <class F> void rejected(F f, const std::string& prefix = {}) {
     try {
         f();
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        expect(std::string(e.what()).find(prefix) == 0, e.what());
         return;
     }
     throw std::runtime_error("Missing rejection");
@@ -1505,19 +1506,23 @@ void duplicate_pose_scope() {
     }
 }
 void native_admission_faults() {
-    for (int mode = 0; mode<6; ++mode) {
+    for (int mode = 0; mode<7; ++mode) {
         Fake f;
         TaliteClient c(config(), f.ops());
         connect_ready(c);
         f.state(1);
         auto s = c.state().value;
         ++s.seq;
+        // A new epoch must not supply the missing right arm from the previous epoch.
+        if (mode < 2) ++s.session_epoch;
+        std::string reason;
         switch (mode) {
             case 0:s.arm[1].joint.dof = 6;
             break;
             case 1:
                 s.arm[1].joint.fresh = 0;
                 s.fresh_mask &= ~TALITE_STATE_SRC_RIGHT_JOINTS;
+                reason = "Joint feedback unavailable";
                 break;
             case 2:s.fsm = talite_fsm_right_arm_only;
             break;
@@ -1525,15 +1530,69 @@ void native_admission_faults() {
             break;
             case 4:s.arm[0].last_reject = talite_reject_collision;
             break;
-            case 5:s.arm[0].joint.position[3] = 0.;
+            case 5:
+            case 6:
+                s.arm[0].joint.position[3] = mode == 5 ? 0. : NAN;
+                reason = "Invalid measured joint (joint=3, value=" + std::to_string(s.arm[0].joint.position[3]) +
+                         ", limit=[0.230000, 2.220000]";
             break;
         }
         f.emit(s);
         rejected([&] {
-            c.admit(3, 2, 0, 1., {0,0}, true, monotonic());
-        });
+            c.admit(s.session_epoch, s.seq, c.session_info().generation, 1., {0,0}, true, monotonic());
+        }, reason);
         expect(!c.safe_stop().commands_attempted, "Invalid native admission touched control");
     }
+}
+void partial_joint_feedback() {
+    Fake f;
+    auto cfg = config();
+    cfg.chassis = false;
+    cfg.sensor_timeout = .15;
+    TaliteClient c(cfg, f.ops());
+    connect_ready(c);
+    f.state(1);
+    auto s = c.state().value;
+    Q expected = origin;
+    for (int side : {0, 1}) {
+        ++s.seq;
+        s.fresh_mask = 64u << side;
+        expected[side*7] += .1;
+        s.arm[side].joint.position[0] = expected[side*7];
+        s.arm[1-side].joint.position[0] = NAN;
+        f.emit(s);
+    }
+    auto g = c.admit(3, s.seq, 0, cfg.sensor_timeout, {0,0}, true, monotonic());
+    expect(c.last_command() == expected, "Hold did not use each arm's latest fresh joints");
+    until([&] { return c.target_reached(); });
+    auto sample = [&](uint32_t mask) {
+        ++s.seq;
+        s.fresh_mask = mask;
+        f.emit(s);
+    };
+    sample(TALITE_STATE_SRC_LEFT_EE);
+    sample(TALITE_STATE_SRC_LEFT_EE);
+    expect(!c.confirm(g), "Cached pre-hold joints confirmed hold");
+    s.arm[0].joint.position[0] = expected[0];
+    sample(TALITE_STATE_SRC_LEFT_JOINTS);
+    sample(TALITE_STATE_SRC_RIGHT_JOINTS);
+    sample(TALITE_STATE_SRC_LEFT_EE);
+    expect(!c.confirm(g), "One fresh pair confirmed hold twice");
+    sample(TALITE_STATE_SRC_RIGHT_JOINTS);
+    sample(TALITE_STATE_SRC_LEFT_JOINTS);
+    expect(c.confirm(g), "Alternating fresh arms failed to confirm hold");
+    // Keep the left arm and sensor lease live while the right arm ages out.
+    until([&] {
+        sample(TALITE_STATE_SRC_LEFT_JOINTS);
+        if (!c.latched()) {
+            try { c.refresh_health(cfg.sensor_timeout, {0,0}, monotonic()); }
+            catch (...) { if (!c.latched()) throw; }
+        }
+        return c.latched();
+    });
+    auto errors = c.safe_stop().errors;
+    expect(std::find(errors.begin(), errors.end(), "Joint feedback unavailable") != errors.end(),
+           "Missing right arm did not expire independently");
 }
 void native_deadlines() {
     for (int mode = 0; mode < 4; ++mode) {
@@ -1588,7 +1647,7 @@ void invalid_targets() {
             break;
             case 1:cmd.q[10] = 0;
             break;
-            case 2:cmd.q[0] += .095;
+            case 2:cmd.q[0] += .16;
             break;
             case 3:cmd.grip[1] = INFINITY;
             break;
@@ -2281,6 +2340,7 @@ int main(int argc, char** argv) {
         duplicate_pose_scope();
         ee_in_flight_revoke();
         native_admission_faults();
+        partial_joint_feedback();
         native_deadlines();
         interrupt_stop_wait();
         invalid_targets();

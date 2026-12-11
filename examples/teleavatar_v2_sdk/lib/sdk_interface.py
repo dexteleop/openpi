@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from enum import StrEnum
+import logging
 from pathlib import Path
 import threading
 import time
@@ -14,6 +15,19 @@ from .joint_safety import JointLimits
 from .joint_safety import joints
 from .sdk_loader import load_sdk
 from .sdk_video_interface import SDKH265VideoInterface
+
+LOGGER = logging.getLogger(__name__)
+
+
+def fresh_joint_feedback(state, cache, stamp, now, timeout):
+    for side, arm in enumerate(state["arm"]):
+        joint = arm["joint"]
+        if state["fresh_mask"] & (64 << side) and joint["fresh"] and joint["dof"] == 7:
+            cache[side] = joint, stamp
+    oldest = min((entry[1] for entry in cache if entry is not None), default=stamp)
+    if all(entry is not None and 0 <= now - entry[1] <= timeout for entry in cache):
+        return [entry[0] for entry in cache], oldest
+    return None, oldest
 
 
 class Phase(StrEnum):
@@ -77,20 +91,20 @@ class JointSDKConfig(SDKConnectionConfig):
     enable_chassis: bool = False
     chassis_limits: tuple[float, float, float] = (0.1, 0.1, 0.2)
     control_frequency: float = 45.0
-    sensor_timeout: float = 1.0
-    max_sensor_skew: float = 0.2
+    sensor_timeout: float = 2.0
+    max_sensor_skew: float = 0.3
     max_source_skew: float | None = None
     initial_action_timeout: float = 5.0
     action_lease: float = 2.0
     writer_progress_timeout: float = 0.25
     ready_timeout: float = 8.0
     initial_data_timeout: float = 10.0
-    max_joint_vel: float = 4.0
+    max_joint_vel: float = 7.0
     takeoff_max_vel: float | None = None
-    max_step_rad: float = 0.10
-    max_takeoff_dev_rad: float = 0.25
-    max_command_dev_rad: float = 0.30
-    max_tracking_error_rad: float = 0.35
+    max_step_rad: float = 0.15
+    max_takeoff_dev_rad: float = 0.50
+    max_command_dev_rad: float = 0.45
+    max_tracking_error_rad: float = 0.50
     soft_margin: float = 0.0
     clip_to_limits: bool = True
     hard_limit_tolerance: float = 0.05
@@ -106,6 +120,7 @@ class JointSDKConfig(SDKConnectionConfig):
     strict_video_continuity: bool = False
     strict_manifest: bool = False
     strict_contract: bool = False
+    strict_guards: bool = False
 
     def validate(self):
         self._validate_session(self.action_lease)
@@ -115,6 +130,18 @@ class JointSDKConfig(SDKConnectionConfig):
             raise ValueError("Invalid takeoff speed bound")
         if self.hard_limit_tolerance < 0 or self.measured_limit_tolerance < 0:
             raise ValueError("Invalid limit tolerance")
+        if self.max_joint_vel / self.control_frequency < self.max_step_rad:
+            LOGGER.warning(
+                "max_joint_vel / control_frequency (%.4f rad) < max_step_rad (%.4f rad); velocity limit will cap steps",
+                self.max_joint_vel / self.control_frequency,
+                self.max_step_rad,
+            )
+        if self.max_tracking_error_rad < self.max_command_dev_rad:
+            LOGGER.warning(
+                "max_tracking_error_rad (%.4f rad) < max_command_dev_rad (%.4f rad)",
+                self.max_tracking_error_rad,
+                self.max_command_dev_rad,
+            )
 
     def native_config(self, limits: JointLimits | None = None):
         cfg = {
@@ -163,11 +190,13 @@ class SDKInterface:
         self.state_epoch = None
         self.sequence = None
         self._last_fresh_ee = None
+        self._last_fresh_joint = [None, None]
         self.generation = None
         self.video_generation = None
         self.dry_last = None
         self.first_action = None
         self.last_obs_metrics = None
+        self._last_skew_warn = -np.inf
         self.lock = threading.RLock()
         self.stop_lock = threading.Lock()
         self.close_lock = threading.Lock()
@@ -232,9 +261,21 @@ class SDKInterface:
         if not self.state_only:
             self.video.start()
 
-    def _state(self, *, motion):
+    def _check_output(self):
         if self.shutdown.is_set() or self.robot.latched():
-            raise RuntimeError(f"Output latched: {self.failure or self.robot.events()}")
+            cause = self.failure or ", ".join(self.robot.events()) or "session stopped"
+            raise RuntimeError(f"Output latched: {cause.removeprefix('Output latched: ')}")
+
+    def _stale_state(self, s, age):
+        if self.state_mask == 192:
+            return RuntimeError(
+                f"Stale joint state (seq={s['seq']}, left_fresh={bool(s['fresh_mask'] & 64)}, "
+                f"right_fresh={bool(s['fresh_mask'] & 128)}, age={age:.3f}s)"
+            )
+        return RuntimeError(f"Stale {self.state_name} state")
+
+    def _state(self, *, motion):
+        self._check_output()
         s = self.robot.get_state()
         info = self.robot.session_info()
         now = self.clock()
@@ -254,7 +295,9 @@ class SDKInterface:
         elif state_epoch != self.state_epoch:
             raise RuntimeError("Session generation/epoch mismatch")
         if info["state"] != 2 or info["arm_dof"] != 7 or info["flags"] & 3 != 3:
-            raise RuntimeError("Dual-arm session unavailable")
+            raise RuntimeError(
+                f"Dual-arm session unavailable (state={info['state']}, dof={info['arm_dof']}, flags={info['flags']:#x})"
+            )
         stamp = s["recv_mono_s"]
         if self.sequence is not None:
             seq, original = self.sequence
@@ -263,9 +306,8 @@ class SDKInterface:
             if s["seq"] == seq:
                 stamp = original
         self.sequence = s["seq"], stamp
-        fresh_ok = s["fresh_mask"] & self.state_mask == self.state_mask
         if stamp <= 0 or not 0 <= now - stamp <= self.config.sensor_timeout:
-            raise RuntimeError(f"Stale {self.state_name} state")
+            raise self._stale_state(s, now - stamp)
         if motion and (s["fault_active"] or s["machine_error_code"] or s["fsm"] not in self.config.allowed_fsm):
             raise RuntimeError(
                 f"Unsafe dual-arm state fsm={s['fsm']} fault={s['fault_active']} error={s['machine_error_code']}"
@@ -276,7 +318,13 @@ class SDKInterface:
             and s["authority_active"] != 1
         ):
             raise RuntimeError("Lost dual-arm authority")
-        if fresh_ok:
+        if self.state_mask == 192:
+            feedback, stamp = fresh_joint_feedback(s, self._last_fresh_joint, stamp, now, self.config.sensor_timeout)
+            if feedback is None:
+                raise self._stale_state(s, now - stamp)
+            s = {**s, "arm": [{**arm, "joint": joint} for arm, joint in zip(s["arm"], feedback, strict=True)]}
+            return s, self._wire_state(s, info, motion), stamp
+        if s["fresh_mask"] & self.state_mask == self.state_mask:
             wire = self._wire_state(s, info, motion)
             if self.state_mask == 3:
                 self._last_fresh_ee = (wire, stamp)
@@ -287,16 +335,26 @@ class SDKInterface:
             prev_wire, prev_stamp = self._last_fresh_ee
             if 0 <= now - prev_stamp <= self.config.sensor_timeout:
                 return s, prev_wire, prev_stamp
-        raise RuntimeError(f"Stale {self.state_name} state")
+        raise self._stale_state(s, now - stamp)
+
+    def _gop_wait_s(self):
+        if self.config.strict_video_continuity:
+            return 0.0
+        if self.phase in (Phase.HOLDING, Phase.CONTROLLING):
+            if getattr(self.config, "enable_chassis", False):
+                return 0.0
+            return min(0.5, self.config.sensor_timeout / 2)
+        return self.config.sensor_timeout
 
     def _sensors(self, *, images=False, motion=True):
-        if self.shutdown.is_set() or self.robot.latched():
-            raise RuntimeError(f"Output latched: {self.failure or self.robot.events()}")
+        self._check_output()
         views = frame = None
-        if not self.state_only and images:
-            # Run YUV->RGB conversion and resize outside self.lock so RTC inference
-            # never stalls the 45 Hz control loop or sensor supervisor.
-            views, frame = self.video.images()
+        if not self.state_only:
+            # RGB conversion and GOP waits must stay outside the state/supervisor lock.
+            if images:
+                views, frame = self.video.images(gop_wait_s=self._gop_wait_s())
+            else:
+                frame = self.video.metadata(gop_wait_s=self._gop_wait_s())
         with self.lock:
             s, state, stamp = self._state(motion=motion)
             if self.state_only:
@@ -308,8 +366,6 @@ class SDKInterface:
                 ):
                     raise RuntimeError("Robot source clock skew exceeded")
                 return s, state, None, stamp, None
-            if not images:
-                frame = self.video.metadata()
             if frame["session_epoch"] != s["session_epoch"]:
                 raise RuntimeError("Video epoch mismatch")
             version = (frame["stream_generation"], frame["decode_generation"])
@@ -322,24 +378,29 @@ class SDKInterface:
             received = frame["recv_mono_s"]
             observed = min(stamp, received)
             now = self.clock()
+            skew = abs(stamp - received)
             if (
                 not 0 <= now - received <= self.config.sensor_timeout
                 or not 0 <= now - observed <= self.config.sensor_timeout
-                or not abs(stamp - received) <= self.config.max_sensor_skew
+                or (skew > self.config.max_sensor_skew and getattr(self.config, "strict_guards", True))
             ):
                 raise RuntimeError("Sensor age or receive skew exceeded")
             if self.config.max_source_skew is not None:
                 source = [frame["timestamp_us"], *self._source_stamps(s)]
                 if min(source) <= 0 or max(source) - min(source) > self.config.max_source_skew * 1e6:
                     raise RuntimeError("Robot source clock skew exceeded")
+            if skew > self.config.max_sensor_skew and now - self._last_skew_warn >= 2.0:
+                self._last_skew_warn = now
+                LOGGER.warning(
+                    "Sensor receive skew %.1f ms exceeds %.1f ms", skew * 1000, self.config.max_sensor_skew * 1000
+                )
             return s, state, views, observed, frame
 
     def wait_for_initial_data(self):
         end = time.monotonic() + self.config.initial_data_timeout
         while True:
             try:
-                self._sensors(motion=False)
-                return
+                return self._sensors(motion=False)[0]
             except RuntimeError:
                 if self.robot.latched() or self.video.failure or time.monotonic() >= end:
                     raise
@@ -511,6 +572,7 @@ class SDKInterface:
             with self.lock:
                 if self.identity != identity:
                     self.identity, self.state_epoch, self.sequence, self._last_fresh_ee = identity, None, None, None
+                    self._last_fresh_joint = [None, None]
         state = read("state", self.robot.raw_state)
         events = self.robot.events()
         validated = read("observation", lambda: self._observe(motion=False))
@@ -554,6 +616,7 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
         self.capture_submit = False
         self.accepted_submits = 0
         self.last_submit_context = None
+        self._last_chassis_warn = -np.inf
         limits = JointLimits.load(config.soft_margin)
         self.guard = JointGuard(
             limits,
@@ -565,6 +628,7 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
             clip_to_limits=config.clip_to_limits,
             hard_limit_tolerance=config.hard_limit_tolerance,
             measured_limit_tolerance=config.measured_limit_tolerance,
+            strict_guards=config.strict_guards,
         )
         robot = (
             robot
@@ -598,8 +662,6 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
         state = np.zeros(48, dtype=np.float32)
         for side, arm in enumerate(s["arm"]):
             j = arm["joint"]
-            if j["dof"] != 7 or not j["fresh"]:
-                raise RuntimeError("Invalid joint DOF or freshness")
             if motion and arm["last_reject"]:
                 raise RuntimeError(f"Arm {side} reject={arm['last_reject']} seq={arm['last_reject_cmd_seq']}")
             if (
@@ -624,9 +686,15 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
             raise RuntimeError("Chassis capability or fresh feedback missing")
         return state
 
+    def _measured_joints(self, s, state):
+        if self.config.strict_guards:
+            return joints(state)
+        # Native bounds use the original double-precision feedback. The policy wire state is float32.
+        return np.concatenate([arm["joint"]["position"] for arm in s["arm"]])
+
     def measured(self):
         s, state, _, stamp, _ = self._sensors()
-        return joints(state), s["seq"], stamp
+        return self._measured_joints(s, state), s["seq"], stamp
 
     def previous(self, measured):
         if self.config.publish and self.phase != Phase.READ_ONLY:
@@ -635,7 +703,7 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
 
     def preflight(self, actions):
         try:
-            self._preflight(actions)
+            return self._preflight(actions)
         except BaseException:
             if self.config.publish:
                 self.disable_output()
@@ -654,7 +722,7 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
             )
         ):
             raise ValueError("Slow takeoff velocity limit")
-        self.guard.preflight(
+        arr = self.guard.preflight(
             actions,
             measured=measured,
             previous=previous,
@@ -662,14 +730,28 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
             chassis=self.config.enable_chassis,
             takeoff=self.first_action is None,
         )
-        if self.config.enable_chassis and np.any(np.abs(np.asarray(actions)[:, 16:]) > self.config.chassis_limits):
-            raise ValueError("Chassis velocity limit")
+        self._limit_chassis(arr)
+        return arr
+
+    def _limit_chassis(self, arr):
+        if not self.config.enable_chassis:
+            return
+        velocity = arr[:, 16:]
+        limits = np.asarray(self.config.chassis_limits)
+        if np.any(np.abs(velocity) > limits):
+            if self.config.strict_guards:
+                raise ValueError("Chassis velocity limit")
+            np.clip(velocity, -limits, limits, out=velocity)
+            now = self.clock()
+            if now - self._last_chassis_warn >= 2.0:
+                self._last_chassis_warn = now
+                LOGGER.warning("Chassis velocity clipped to %s", limits)
 
     def submit(self, action, observed_at, *, not_before=None):
         try:
             row = validate_chunk(np.asarray(action)[None, :], chassis=self.config.enable_chassis)
             s, state, _, health, frame = self._sensors()
-            measured = joints(state)
+            measured = self._measured_joints(s, state)
             row = self.guard.preflight(
                 row,
                 measured=measured,
@@ -678,8 +760,7 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
                 chassis=self.config.enable_chassis,
                 takeoff=self.first_action is None,
             )
-            if self.config.enable_chassis and np.any(np.abs(row[0, 16:]) > self.config.chassis_limits):
-                raise ValueError("Chassis velocity limit")
+            self._limit_chassis(row)
             q = joints(row[0])
             grip = [gripper_effort_to_trigger(row[0, i]) for i in (7, 15)]
             if self.config.publish and self.phase not in (Phase.HOLDING, Phase.CONTROLLING):

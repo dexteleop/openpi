@@ -14,6 +14,7 @@ if __package__ in (None, ""):
 from examples.teleavatar_v2_ee.shutdown import handle_sigterm
 from examples.teleavatar_v2_sdk.lib.sdk_interface import JointSDKConfig
 from examples.teleavatar_v2_sdk.lib.sdk_interface import TeleavatarV2JointSDKInterface
+from examples.teleavatar_v2_sdk.lib.sdk_interface import fresh_joint_feedback
 
 HOME_VERSION = "teleavatar-v2-ros-home-v1"
 LEFT = (0.41, 1.16, -0.47, 0.90, 0.23, -0.15, 0.60)
@@ -23,6 +24,7 @@ RIGHT = (-0.50, -0.92, 0.52, -1.28, 0.32, 0.55, -0.52)
 @dataclass
 class Args(JointSDKConfig):
     max_joint_vel: float = 0.4
+    measured_limit_tolerance: float = 0.2
     left_home: tuple[float, ...] = LEFT
     right_home: tuple[float, ...] = RIGHT
     duration: float = 3.0
@@ -87,30 +89,36 @@ def run(args, interface):
     stable_sources = None
     source_advanced = [False, False]
     last_stamp = None
+    joint_cache = [None, None]
     while time.monotonic() < deadline:
         _, _, observed = interface.measured()
         gap, samples = interface.robot.drain_feedback()
         if gap:
             stable = stable_sources = None
             source_advanced = [False, False]
+            joint_cache = [None, None]
         for state in samples:
             stamp = state["recv_mono_s"]
-            arms = [a["joint"] for a in state["arm"]]
-            source = tuple(a["sample_time_us"] for a in arms)
-            valid = (
+            now = time.monotonic()
+            arms = None
+            if (
                 (state["session_epoch"] == 0 or state["session_epoch"] == interface.identity[1])
                 and (interface.state_epoch is None or state["session_epoch"] == interface.state_epoch)
-                and state["fresh_mask"] & 192 == 192
-                and len(arms) == 2
-                and all(a["fresh"] and a["dof"] == 7 for a in arms)
-                and min(source) > 0
-                and 0 <= time.monotonic() - stamp <= args.sensor_timeout
+                and len(state["arm"]) == 2
+                and 0 <= now - stamp <= args.sensor_timeout
+            ):
+                arms, last_stamp = fresh_joint_feedback(state, joint_cache, stamp, now, args.sensor_timeout)
+            else:
+                joint_cache = [None, None]
+            if arms is None or not (
+                all(a["sample_time_us"] > 0 for a in arms)
                 and np.all(np.abs(np.concatenate([a["position"] for a in arms]) - target) <= 0.05)
-            )
-            if not valid:
+            ):
                 stable = stable_sources = None
                 source_advanced = [False, False]
-            elif stable is None:
+                continue
+            source = tuple(a["sample_time_us"] for a in arms)
+            if stable is None:
                 stable = stamp
                 stable_sources = source
                 source_advanced = [False, False]
@@ -118,7 +126,6 @@ def run(args, interface):
                 for side in (0, 1):
                     if source[side] > stable_sources[side]:
                         source_advanced[side] = True
-            last_stamp = stamp
         if (
             stable is not None
             and last_stamp is not None

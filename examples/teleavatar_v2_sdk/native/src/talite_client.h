@@ -44,7 +44,7 @@ struct Config {
     double lift_limit = 0.5, jog_lease = 0.25;
     std::string video_queue = "gop_fifo";
     size_t max_frames = 16, max_bytes = 16<<20;
-    double sensor_timeout = 1.0, max_vel = 4.0, takeoff_vel = 4.0, max_step = .10, soft_margin = 0.0, takeoff = .25, command_deviation = .30, tracking = .35;
+    double sensor_timeout = 2.0, max_vel = 7.0, takeoff_vel = 7.0, max_step = .15, soft_margin = 0.0, takeoff = .50, command_deviation = .45, tracking = .50;
     double measured_limit_tolerance = .02;
     double ramp = 1./45, tick = .005, lease = 2.0, progress_timeout = .25, initial_timeout = 5.0;
     std::vector<int> allowed_fsm{0, 4, 7, 8};
