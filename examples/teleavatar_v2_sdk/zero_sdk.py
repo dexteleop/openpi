@@ -1,6 +1,7 @@
 """Return both arms to the versioned TeleAvatar home posture."""
 
 from dataclasses import dataclass, field
+import logging
 import math
 from pathlib import Path
 import sys
@@ -15,7 +16,12 @@ from examples.teleavatar_v2_ee.shutdown import handle_sigterm
 from examples.teleavatar_v2_sdk.lib.sdk_interface import JointSDKConfig
 from examples.teleavatar_v2_sdk.lib.sdk_interface import TeleavatarV2JointSDKInterface
 from examples.teleavatar_v2_sdk.lib.sdk_interface import fresh_joint_feedback
+from examples.teleavatar_v2_sdk.lib.session import DeploymentSession
+from examples.teleavatar_v2_sdk.lib.session import log_connected
+from examples.teleavatar_v2_sdk.lib.session import log_sensors_ready
+from examples.teleavatar_v2_sdk.lib.session import parse_cli
 
+DESCRIPTION = "Return both arms to home. See --help-advanced for --advanced.* options."
 HOME_VERSION = "teleavatar-v2-ros-home-v1"
 LEFT = (0.41, 1.16, -0.47, 0.90, 0.23, -0.15, 0.60)
 RIGHT = (-0.50, -0.92, 0.52, -1.28, 0.32, 0.55, -0.52)
@@ -23,6 +29,17 @@ RIGHT = (-0.50, -0.92, 0.52, -1.28, 0.32, 0.55, -0.52)
 
 @dataclass
 class AdvancedArgs:
+    """Session settings and homing guard tolerances."""
+
+    #: Override the client certificate file.
+    cert_path: str = JointSDKConfig.cert_path
+    #: Override the client private key file.
+    key_path: str = JointSDKConfig.key_path
+    #: Robot connection TLS mode.
+    tls: str = JointSDKConfig.tls
+    #: Allowed measured joint excursion beyond hard limits in radians.
+    measured_limit_tolerance: float = 0.2
+    #: Homing control rate in Hz.
     control_frequency: float = JointSDKConfig.control_frequency
     sensor_timeout: float = JointSDKConfig.sensor_timeout
     log_dir: str = JointSDKConfig.log_dir
@@ -34,30 +51,35 @@ class AdvancedArgs:
 
 
 @dataclass
-class Args:
-    """Return both arms to the home posture. Add --publish to execute the move."""
-
+class _DailyArgs:
+    #: Robot address to connect to.
     address: str = JointSDKConfig.address
+    #: Directory containing the robot CA and client credentials.
     pki_dir: str = JointSDKConfig.pki_dir
-    cert_path: str = JointSDKConfig.cert_path
-    key_path: str = JointSDKConfig.key_path
-    tls: str = JointSDKConfig.tls
+    #: Certificate environment (TEST or PROD).
     cert_environment: str = JointSDKConfig.cert_environment
+    #: Send the home trajectory to the robot.
     publish: bool = JointSDKConfig.publish
+    #: Maximum joint velocity in rad/s.
     max_joint_vel: float = 0.4
     #: Minimum travel time in seconds.
     duration: float = 3.0
+    #: Time limit for travel and convergence in seconds.
     total_timeout: float = 25.0
+    #: Seven left-arm home angles in radians.
     left_home: tuple[float, ...] = LEFT
+    #: Seven right-arm home angles in radians.
     right_home: tuple[float, ...] = RIGHT
-    measured_limit_tolerance: float = 0.2
+
+
+@dataclass
+class Args(_DailyArgs):
     advanced: AdvancedArgs = field(default_factory=AdvancedArgs)
 
     def to_sdk_config(self) -> JointSDKConfig:
         return JointSDKConfig(
-            address=self.address, pki_dir=self.pki_dir, cert_path=self.cert_path, key_path=self.key_path,
-            tls=self.tls, cert_environment=self.cert_environment, publish=self.publish,
-            max_joint_vel=self.max_joint_vel, measured_limit_tolerance=self.measured_limit_tolerance,
+            address=self.address, pki_dir=self.pki_dir, cert_environment=self.cert_environment,
+            publish=self.publish, max_joint_vel=self.max_joint_vel,
             enable_chassis=False, joint_only=True, **vars(self.advanced),
         )
 
@@ -69,7 +91,7 @@ class Args:
 
 
 def home_path(q_start, target, args, guard):
-    guard.limits.check(q_start, tolerance=args.measured_limit_tolerance, check_soft=False)
+    guard.limits.check(q_start, tolerance=args.advanced.measured_limit_tolerance, check_soft=False)
     guard.limits.check(target)
     start_safe = guard.limits.clip(q_start)
     travel = float(np.max(np.abs(target - start_safe)))
@@ -174,20 +196,16 @@ def run(args, interface):
 def main(args):
     args.validate()
     interface = TeleavatarV2JointSDKInterface(args.to_sdk_config())
-    try:
+    with DeploymentSession(interface):
         interface.guard.limits.check(np.array((*args.left_home, *args.right_home)))
         interface.connect()
-        interface.wait_for_initial_data()
+        state = interface.wait_for_initial_data()
+        log_connected(interface.config)
+        log_sensors_ready(interface, state)
         run(args, interface)
-    finally:
-        report = interface.close()
-        print("StopReport", report)
-        if not report["complete"] or report["errors"]:
-            raise RuntimeError(f"Home stop: {report}")
 
 
 if __name__ == "__main__":
-    import tyro
-
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S")
     with handle_sigterm():
-        main(tyro.cli(Args))
+        main(parse_cli(Args, _DailyArgs, DESCRIPTION))

@@ -1159,9 +1159,11 @@ void ee_hold_zero_sample_clock() {
     expect(c.confirm(g), "Zero sample_time_us firmware blocked EE hold");
     // Once a positive timestamp is observed, regressing back to 0 latches.
     next_ee_sample(f, s);
+    const auto previous = s.sample_time_us;
     zero_sample();
     expect(c.latched(), "Regression to a zero timestamp failed to latch");
-    expect(c.safe_stop().errors.at(0) == "Robot sample clock regressed", "Wrong zero-clock failure");
+    expect(c.safe_stop().errors.at(0) == "Robot sample clock regressed: sample=0, previous=" + std::to_string(previous),
+           "Wrong zero-clock failure");
 }
 void ee_takeoff_drift_during_send() {
     Fake f;
@@ -1483,7 +1485,7 @@ void robot_sample_clock() {
         }
         expect(c.latched(), "Fresh seq/receive time hid stalled robot sample time");
         auto errors = c.safe_stop().errors;
-        auto reason = regress ? "Robot sample clock regressed" : "Frozen robot sample clock";
+        auto reason = regress ? "Robot sample clock regressed: sample=99, previous=100" : "Frozen robot sample clock";
         expect(std::find(errors.begin(), errors.end(), reason) != errors.end(), "Wrong sample clock failure");
     }
 }
@@ -1525,8 +1527,10 @@ void native_admission_faults() {
                 reason = "Joint feedback unavailable";
                 break;
             case 2:s.fsm = talite_fsm_right_arm_only;
+                reason = "Dual-arm FSM (seq=2, fsm=" + std::to_string(s.fsm);
             break;
-            case 3:s.arm[0].tracking_error = NAN;
+            case 3:s.arm[0].tracking_error = -0.75;
+                reason = "Tracking error (side=left, tracking_error=-0.750000, limit=0.500000)";
             break;
             case 4:s.arm[0].last_reject = talite_reject_collision;
             break;
@@ -1633,21 +1637,26 @@ void interrupt_stop_wait() {
     expect(client.close().complete && fake.packets.back().mask == 0, "Interrupted stop abandoned release");
 }
 void invalid_targets() {
-    for (int mode = 0; mode<7; mode++) {
+    for (int mode = 0; mode<9; mode++) {
         Fake f;
         auto cfg = config();
+        if (mode == 7) cfg.takeoff_vel = .45;
+        if (mode == 8) cfg.takeoff = .01;
         TaliteClient c(cfg, f.ops());
         auto g = hold(c, f);
         Intent cmd;
         cmd.q = origin;
         cmd.chassis = std::array<double, 3>{};
         double issued = monotonic();
+        std::string reason;
         switch (mode) {
             case 0:cmd.q[0] = NAN;
             break;
             case 1:cmd.q[10] = 0;
+                reason = "Joint limit (joint=10 [r_joint4], value=0.000000, limit=[-2.200000, -0.250000])";
             break;
             case 2:cmd.q[0] += .16;
+                reason = "Joint step/velocity (joint=0 [l_joint1], delta=0.160000, limit=0.150000)";
             break;
             case 3:cmd.grip[1] = INFINITY;
             break;
@@ -1657,10 +1666,16 @@ void invalid_targets() {
             break;
             case 6:cmd.chassis = std::array<double, 3>{0, 1, 0};
             break;
+            case 7:
+            case 8:
+                cmd.q[13] += .02;
+                reason = std::string(mode == 7 ? "Slow takeoff velocity" : "Command-to-feedback deviation") +
+                         " (joint=13 [r_joint7], delta=0.020000, limit=0.010000)";
+                break;
         }
         rejected([&] {
             c.submit(g, cmd, .2, issued);
-        });
+        }, reason);
         expect(c.latched(), "Invalid submission failed open");
     }
 }
@@ -1784,6 +1799,10 @@ void state_edges() {
             else s.fault_active = 1;
             f.emit(s);
             expect(c.latched(), "Callback failed to latch synchronously");
+            auto reason = c.events().back();
+            if (mode == 2) expect(reason.find("authority=0") != std::string::npos, reason.c_str());
+            if (mode == 3) expect(reason.find("right_reject=" + std::to_string(s.arm[1].last_reject)) != std::string::npos, reason.c_str());
+            if (mode == 4) expect(reason.find("fault=1") != std::string::npos, reason.c_str());
             f.state(13);
             rejected([&]{ c.confirm(gen); });
         }

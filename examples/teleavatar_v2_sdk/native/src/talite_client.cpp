@@ -26,6 +26,19 @@ void require(bool ok, const char* message) {
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
 }
+std::string joint_label(size_t i) {
+    return "joint=" + std::to_string(i) + " [" + (i < 7 ? "l_joint" : "r_joint") + std::to_string(i % 7 + 1) + "]";
+}
+void check_delta(const char* message, size_t i, double delta, double limit, double tolerance = 0.) {
+    if (!(delta <= limit + tolerance))
+        throw std::runtime_error(std::string(message) + " (" + joint_label(i) + ", delta=" +
+                                 std::to_string(delta) + ", limit=" + std::to_string(limit) + ")");
+}
+std::string state_details(const talite_state& s) {
+    return " (seq=" + std::to_string(s.seq) + ", fsm=" + std::to_string(s.fsm) +
+           ", authority=" + std::to_string(s.authority_active) + ", fault=" + std::to_string(s.fault_active) +
+           ", machine_error=" + std::to_string(s.machine_error_code) + ", epoch=" + std::to_string(s.session_epoch) + ")";
+}
 void check(talite_result rc, const char* op) {
     if (rc != talite_result_success) throw std::runtime_error(std::string(op) + " rc=" + std::to_string(rc));
 }
@@ -354,7 +367,8 @@ struct TaliteClient::Core {
             last_joint_fresh_mono = {};
         }
         if (cfg.publish && (active || s.sample_time_us) && s.sample_time_us < last_sample_time_us)
-            latch("Robot sample clock regressed");
+            latch("Robot sample clock regressed: sample=" + std::to_string(s.sample_time_us) +
+                  ", previous=" + std::to_string(last_sample_time_us));
         if (same_epoch && s.seq <= old.seq) {
             bool conflict = s.struct_size != old.struct_size || s.authority_active != old.authority_active || s.fault_active != old.fault_active ||
                 s.machine_error_code != old.machine_error_code || s.fsm != old.fsm || s.fresh_mask != old.fresh_mask;
@@ -373,7 +387,8 @@ struct TaliteClient::Core {
             if (s.seq < old.seq || conflict) {
                 feedback_gap = true;
                 state_corrupted = true;
-                if (cfg.publish) latch("Regressed or contradictory state sequence");
+                if (cfg.publish) latch("Regressed or contradictory state sequence: previous=" +
+                                       std::to_string(old.seq) + state_details(s));
             }
             return;
         }
@@ -387,7 +402,7 @@ struct TaliteClient::Core {
             session.flags = 0;
             current_epoch = s.session_epoch;
             if (have_state || have_video) reset_video("session_epoch");
-            if (active) latch("Session epoch changed");
+            if (active) latch("Session epoch changed: previous=" + std::to_string(old.session_epoch) + state_details(s));
         }
         bool sequence_gap = same_epoch && s.seq != old.seq+1;
         if (sequence_gap) link.state_frames_lost += s.seq - old.seq - 1;
@@ -431,9 +446,10 @@ struct TaliteClient::Core {
         }
         if (cfg.publish && !cfg.base_lift_only &&
             (s.fault_active || s.machine_error_code || s.arm[0].last_reject || s.arm[1].last_reject))
-            latch("Fault or rejected command in state callback");
+            latch("Fault or rejected command in state callback: left_reject=" + std::to_string(s.arm[0].last_reject) +
+                  ", right_reject=" + std::to_string(s.arm[1].last_reject) + state_details(s));
         if (cfg.publish && cfg.base_lift_only && (s.fault_active || s.machine_error_code))
-            latch("Fault in base/lift state callback");
+            latch("Fault in base/lift state callback" + state_details(s));
         if (active && !cfg.base_lift_only && !report.local_latched) {
             try {
                 const bool authority = confirmed || stable_authority > 0;
@@ -487,11 +503,17 @@ struct TaliteClient::Core {
         const auto& sample = snapshot;
         const auto& s = sample.value;
         fresh_state(now);
-        require(s.struct_size == sizeof(s), "Invalid state size");
-        require(s.session_epoch == state_epoch && (s.session_epoch == 0 || s.session_epoch == epoch) &&
-                !s.fault_active && !s.machine_error_code, "Invalid session or faulted state");
-        require(std::find(cfg.allowed_fsm.begin(), cfg.allowed_fsm.end(), s.fsm) != cfg.allowed_fsm.end(), "Dual-arm FSM");
-        require(!authority || !cfg.require_authority_flag || s.authority_active == 1, "Authority lost");
+        if (s.struct_size != sizeof(s))
+            throw std::runtime_error("Invalid state size: received=" + std::to_string(s.struct_size) +
+                                     ", expected=" + std::to_string(sizeof(s)));
+        if (s.session_epoch != state_epoch || (s.session_epoch != 0 && s.session_epoch != epoch) ||
+            s.fault_active || s.machine_error_code)
+            throw std::runtime_error("Invalid session or faulted state" + state_details(s) +
+                                     ", state_epoch=" + std::to_string(state_epoch) + ", session_epoch=" + std::to_string(epoch));
+        if (std::find(cfg.allowed_fsm.begin(), cfg.allowed_fsm.end(), s.fsm) == cfg.allowed_fsm.end())
+            throw std::runtime_error("Dual-arm FSM" + state_details(s));
+        if (authority && cfg.require_authority_flag && s.authority_active != 1)
+            throw std::runtime_error("Authority lost" + state_details(s));
     }
     void workspace(const Pose& pose, double tolerance = 0.) const {
         for (size_t j = 0; j < 3; ++j)
@@ -622,7 +644,11 @@ struct TaliteClient::Core {
                 throw std::runtime_error("Arm rejected target, reason=" + std::to_string(a.last_reject) +
                                          " cmd_seq=" + std::to_string(a.last_reject_cmd_seq));
             }
-            if (s.fresh_mask&(256u<<side)) require(std::isfinite(a.tracking_error) && std::abs(a.tracking_error) <= cfg.tracking, "Tracking error");
+            if ((s.fresh_mask & (256u << side)) &&
+                !(std::isfinite(a.tracking_error) && std::abs(a.tracking_error) <= cfg.tracking))
+                throw std::runtime_error(std::string("Tracking error (side=") + (side == talite_side_left ? "left" : "right") +
+                                         ", tracking_error=" + std::to_string(a.tracking_error) +
+                                         ", limit=" + std::to_string(cfg.tracking) + ")");
             for (size_t j = 0; j<7; ++j) {
                 size_t i = side*7+j;
                 q[i] = joint->position[j];
@@ -643,10 +669,13 @@ struct TaliteClient::Core {
 
     void bounds(const Q& q, const Q& measured, const Q& from, double dt) const {
         for (size_t i = 0; i<q.size(); ++i) {
-            require(q[i] >= j_lower[i]+cfg.soft_margin && q[i] <= j_upper[i]-cfg.soft_margin, "Joint limit");
-            double delta = std::abs(q[i]-from[i]);
-            require(delta <= cfg.max_step+1e-10 && delta <= std::min(cfg.max_vel, j_vel[i])*dt+1e-10, "Joint step/velocity");
-            require(std::abs(q[i]-measured[i]) <= cfg.tracking, "Command tracking deviation");
+            const double lo = j_lower[i]+cfg.soft_margin, hi = j_upper[i]-cfg.soft_margin;
+            if (!(q[i] >= lo && q[i] <= hi))
+                throw std::runtime_error("Joint limit (" + joint_label(i) + ", value=" + std::to_string(q[i]) +
+                                         ", limit=[" + std::to_string(lo) + ", " + std::to_string(hi) + "])");
+            const double step_limit = std::min(cfg.max_step, std::min(cfg.max_vel, j_vel[i])*dt);
+            check_delta("Joint step/velocity", i, std::abs(q[i]-from[i]), step_limit, 1e-10);
+            check_delta("Command tracking deviation", i, std::abs(q[i]-measured[i]), cfg.tracking);
         }
     }
     void extra(const Intent& cmd) const {
@@ -710,7 +739,8 @@ struct TaliteClient::Core {
             }
         } else {
             auto measured = feedback(now, confirmed);
-            for (size_t i = 0; i<14; ++i) require(std::abs(cmd.q[i]-measured[i]) <= cfg.tracking, "In-flight tracking deviation");
+            for (size_t i = 0; i<14; ++i)
+                check_delta("In-flight tracking deviation", i, std::abs(cmd.q[i]-measured[i]), cfg.tracking);
         }
         extra(cmd);
     }
@@ -1043,7 +1073,7 @@ template <class F> void route(F f) noexcept {
         std::lock_guard guard(slot_mutex);
         if (sink) {
             Lock lock(sink->mu);
-            sink->latch();
+            sink->latch("Callback exception");
         }
     }
 }
@@ -1406,11 +1436,12 @@ void TaliteClient::submit(uint64_t gen, const Intent& cmd, double remaining, dou
         require(p->cfg.chassis == cmd.chassis.has_value(), "Explicit chassis domain mismatch");
         p->extra(cmd);
         for (size_t i = 0; i<14; i++) {
-            require(std::abs(cmd.q[i]-q[i]) <= p->cfg.tracking, "Target tracking deviation");
+            const double delta = std::abs(cmd.q[i]-q[i]);
+            check_delta("Target tracking deviation", i, delta, p->cfg.tracking);
             const double command_limit = p->rev ? p->cfg.command_deviation : p->cfg.takeoff;
-            require(std::abs(cmd.q[i]-q[i]) <= command_limit, "Command-to-feedback deviation");
+            check_delta("Command-to-feedback deviation", i, delta, command_limit);
             if (!p->rev && p->cfg.takeoff_vel<p->cfg.max_vel)
-                require(std::abs(cmd.q[i]-q[i]) <= p->cfg.takeoff_vel*p->cfg.ramp, "Slow takeoff velocity");
+                check_delta("Slow takeoff velocity", i, delta, p->cfg.takeoff_vel*p->cfg.ramp);
         }
         if (p->cfg.pose) {
             require(cmd.poses.has_value(), "Pose session requires two explicit poses");

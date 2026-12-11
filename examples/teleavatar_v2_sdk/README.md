@@ -58,7 +58,7 @@ Place your PKI files in a directory `<PKI_DIR>`:
   key.pem     # Client private key (required for default mTLS)
 ```
 
-- Pass `--cert-path` / `--key-path` if your certificate files use different names, or `--tls one_way_tls` to verify only the robot certificate with `ca.pem`.
+- Pass `--advanced.cert-path` / `--advanced.key-path` if your certificate files use different names, or `--advanced.tls one_way_tls` to verify only the robot certificate with `ca.pem`.
 - `--cert-environment` defaults to `TEST`; pass `--cert-environment PROD` to `main.py` and `zero_sdk.py` when using production robot certificates.
 - Ensure `<ROBOT_IP>:4433` (UDP) is reachable from the client host, and switch control authority to AI/SDK on the robot before running `--publish` (read-only observation works while VR holds control, whereas motion commands are ignored).
 
@@ -80,7 +80,7 @@ TeleAvatar V2 (SDK :4433)
 
 `main.py --help` lists the daily connection, playback and recording flags. Use `main.py --help-advanced` for the full list. Advanced flags take a dotted prefix, for example `--advanced.sensor-timeout 3`, `--advanced.rtc-inference-delay 2` or `--advanced.perf-trace trace.jsonl`.
 
-> **Tip**: Before moving the robot, you can verify connectivity, joint feedback, and camera crops read-only with `uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/main.py --observe-only --address <ROBOT_IP> --pki-dir <PKI_DIR> --max-steps 45 --screenshot-dir /tmp/teleavatar-eyes`.
+> **Tip**: Before moving the robot, you can verify connectivity, joint feedback, and camera crops read-only with `uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/main.py --observe-only --address <ROBOT_IP> --pki-dir <PKI_DIR> --max-steps 45 --advanced.screenshot-dir /tmp/teleavatar-eyes`.
 
 ### 1. Zero the Robot (Client)
 
@@ -94,7 +94,7 @@ uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/ze
 
 `--duration` sets the minimum travel time. If the velocity-limited trajectory exceeds `--total-timeout` (default 25 s), increase the timeout or adjust `--max-joint-vel`. Wait for homing to finish before starting playback.
 
-`zero_sdk.py --help` covers joint feedback, home targets and session settings. Set its homing rate with `--advanced.control-frequency`.
+`zero_sdk.py --help` lists the everyday homing flags. Use `zero_sdk.py --help-advanced` for session settings and tuning, including `--advanced.control-frequency`.
 
 ### 2. Start the Policy Server (Server)
 
@@ -139,17 +139,17 @@ Press `Ctrl+C` at any time for a clean zero-velocity hold and safe release.
 | Flag | Default | Purpose |
 | --- | --- | --- |
 | `--publish` / `--no-publish` | `False` | Enable live robot motion (read-only by default) |
-| `--control-frequency` | `45.0` | Policy control rate in Hz (interpolated at 200 Hz) |
-| `--open-loop-horizon` | `10` | Steps executed per chunk when `--rtc` is off |
-| `--smooth-takeoff` / `--no-smooth-takeoff` | `True` | Ramp smoothly from hold pose to the first policy target before playback |
-| `--takeoff-ramp-vel` | `1.0` | Max joint speed in rad/s during smooth takeoff ramp |
+| `--advanced.control-frequency` | `45.0` | Policy control rate in Hz (interpolated at 200 Hz) |
+| `--advanced.open-loop-horizon` | `10` | Steps executed per chunk when `--rtc` is off |
+| `--advanced.smooth-takeoff` / `--advanced.no-smooth-takeoff` | `True` | Ramp smoothly from hold pose to the first policy target before playback |
+| `--advanced.takeoff-ramp-vel` | `1.0` | Max joint speed in rad/s during smooth takeoff ramp |
 | `--max-joint-vel` | `7.0` | Per-joint velocity cap in rad/s |
-| `--max-step-rad` | `0.15` | Per-tick step cap in rad |
+| `--advanced.max-step-rad` | `0.15` | Per-tick step cap in rad |
 | `--strict-guards` | `False` | Preflight the full chunk and fail on guard violations. The default shapes each submitted action against fresh feedback and the previous command. |
-| `--ws-request-timeout` | `120.0` | Policy server WebSocket request timeout in seconds |
+| `--advanced.ws-request-timeout` | `120.0` | Policy server WebSocket request timeout in seconds |
 | `--enable-chassis` | `False` | Enable 19D simultaneous arm + gripper + chassis control |
 | `--chassis-limits` | `0.1 0.1 0.2` | Max chassis speeds `[right (m/s), forward (m/s), ccw (rad/s)]` |
-| `--video-decoder` | `auto` | Video decoder backend: `auto`, `hevc_cuvid` (GPU), or `hevc` (CPU) |
+| `--advanced.video-decoder` | `auto` | Video decoder backend: `auto`, `hevc_cuvid` (GPU), or `hevc` (CPU) |
 
 ## 📷 Camera Format
 
@@ -161,7 +161,7 @@ The robot tiles all three stereo cameras into a single 1280×2720 (W×H) H.265 s
 | `left_color` | `left_wrist_right_eye` | 400×640 | Left wrist inner eye |
 | `right_color` | `right_wrist_left_eye` | 400×640 | Right wrist inner eye |
 
-By default (`--resize-images`), crops are letterboxed to 224×224 on the client before sending over WebSocket to save bandwidth; pass `--no-resize-images` to send native crop resolutions.
+By default (`--advanced.resize-images`), crops are letterboxed to 224×224 on the client before sending over WebSocket to save bandwidth; pass `--advanced.no-resize-images` to send native crop resolutions.
 
 ## 🤏 Gripper Mapping & Chassis Axes
 
@@ -184,10 +184,10 @@ uv run --project examples/teleavatar_v2_sdk python examples/teleavatar_v2_sdk/ma
     --address <ROBOT_IP> --pki-dir <PKI_DIR> \
     --remote-host <SERVER_IP> --remote-port 8000 \
     --prompt "pick up the block" --publish --rtc \
-    --record-rollout ./rollouts --rollout-video-codec auto
+    --record-rollout ./rollouts --advanced.rollout-video-codec auto
 ```
 
-Each capture writes to its own `raw/run_<12-character-id>`. After disconnect, export assigns the next episode index and renames the spool to `raw/episode_<index>`. Use `--no-rollout-keep-raw` to delete the spool after a successful export.
+Each capture writes to its own `raw/run_<12-character-id>`. After disconnect, export assigns the next episode index and renames the spool to `raw/episode_<index>`. Use `--advanced.no-rollout-keep-raw` to delete the spool after a successful export.
 
 You can start another capture while an interrupted run awaits export. To recover its completed steps offline, pass that run’s directory to `finalize`. For example, replace `run_0123456789ab` with the directory from your capture.
 
@@ -203,7 +203,7 @@ For unfinished captures from older versions already named `raw/episode_<index>`,
 | Symptom | Likely Cause | Fix |
 | --- | --- | --- |
 | Build fails with `file format not recognized` on `.so` | Git LFS binaries in `third_party/horus_sdk_demo` were not fetched | Run `git lfs install && git -C third_party/horus_sdk_demo lfs pull` and re-run `build.sh`. |
-| Certificate error or `Certificate environment mismatch` | Wrong filenames, expired cert, or `PROD` cert used with default `TEST` | Place valid `ca.pem`/`cert.pem`/`key.pem` in `<PKI_DIR>` (or pass `--cert-path`/`--key-path`) and pass `--cert-environment PROD` if applicable. |
+| Certificate error or `Certificate environment mismatch` | Wrong filenames, expired cert, or `PROD` cert used with default `TEST` | Place valid `ca.pem`/`cert.pem`/`key.pem` in `<PKI_DIR>` (or pass `--advanced.cert-path`/`--advanced.key-path`) and pass `--cert-environment PROD` if applicable. |
 | `the server refused to accept a new connection` | Another SDK client is still connected to the robot | Close the other client and wait 1–2 s before reconnecting. |
 | Commands send cleanly but arms do not move | Robot control authority is still held by VR | Switch control authority to AI/SDK on the robot before running `--publish`. |
-| `hevc_cuvid` decoder fails to open | Host lacks NVIDIA NVDEC or CUVID support | Use `--video-decoder auto` or `--video-decoder hevc` (CPU decode). |
+| `hevc_cuvid` decoder fails to open | Host lacks NVIDIA NVDEC or CUVID support | Use `--advanced.video-decoder auto` or `--advanced.video-decoder hevc` (CPU decode). |

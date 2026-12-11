@@ -12,9 +12,10 @@ from .rollout_schema import (
     _write_json, gripper_effort_to_trigger, gripper_trigger_to_effort, pack_action, pack_state,
 )
 from .rollout_spool import (
-    MAX_QUEUE_ITEMS, MAX_VIDEO_BYTES, RolloutRecorder, StepRecord, _merge_native,
+    MAX_QUEUE_ITEMS, MAX_VIDEO_BYTES, RolloutRecorder, _merge_native,
     _parameter_sets, _preroll_data, _sanitize_floats, _step_json,
 )
+from .sdk_interface import StepRecord
 
 
 if __name__ == "__main__":

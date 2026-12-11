@@ -26,8 +26,8 @@ from examples.teleavatar_v2_ee.se3_trajectory import smooth_ee_chunk  # noqa: E4
 from examples.teleavatar_v2_ee.shutdown import handle_sigterm  # noqa: E402
 from examples.teleavatar_v2_ee_sdk.lib.sdk_interface import SDKConfig  # noqa: E402
 from examples.teleavatar_v2_ee_sdk.lib.sdk_interface import TeleavatarV2EESDKInterface  # noqa: E402
-from examples.teleavatar_v2_sdk.main import DeploymentSession  # noqa: E402
-from examples.teleavatar_v2_sdk.main import _next_deadline  # noqa: E402
+from examples.teleavatar_v2_sdk.lib.session import DeploymentSession  # noqa: E402
+from examples.teleavatar_v2_sdk.lib.session import _next_deadline  # noqa: E402
 from examples.teleavatar_v2_sdk.lib.perf_recorder import PerfRecorder  # noqa: E402
 from examples.teleavatar_v2_sdk.lib.perf_recorder import compute_report  # noqa: E402
 from examples.teleavatar_v2_sdk.lib.perf_recorder import format_report  # noqa: E402

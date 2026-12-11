@@ -7,7 +7,7 @@ link and video-decoder diagnostics.
 
 Usage:
   # 1) Record during any main.py run (dry-run or live, open-loop or RTC):
-  python main.py ... --perf-trace /tmp/ta2_perf.jsonl
+  python main.py ... --advanced.perf-trace /tmp/ta2_perf.jsonl
 
   # 2) Analyze a recorded trace (terminal summary + optional CSV & PNG chart):
   python perf_recorder.py analyze /tmp/ta2_perf.jsonl \
@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import dataclasses
 import datetime
@@ -120,6 +121,47 @@ class PerfRecorder:
 
     def record_obs(self, metrics: dict[str, Any]) -> None:
         self._emit({"event": "obs", "t_s": self._rel_t(), "live": self._live_playback, **metrics})
+
+    def record_policy_infer(self, observation, result, rows, rtt_ms, validate_ms):
+        request_fields = ("prev_chunk_id", "prefix_start", "inference_delay", "execution_horizon")
+        response_fields = ("chunk_id", "action_horizon", "prefix_shortfall")
+        self.record_infer(
+            client_rtt_ms=rtt_ms,
+            validate_ms=validate_ms,
+            server_timing=result.get("server_timing"),
+            policy_timing=result.get("policy_timing"),
+            request_meta={f"rtc_{k}": observation[f"rtc/{k}"] for k in request_fields if f"rtc/{k}" in observation},
+            response_meta={"action_rows": rows, **{
+                f"rtc_{k}": result[f"rtc/{k}"] for k in response_fields if f"rtc/{k}" in result
+            }},
+        )
+
+    def finish_playback(self, interface, steps, elapsed_s, plot_path):
+        """Snapshot live diagnostics and return a report writer for use after disconnect."""
+        summary = {"steps": steps, "elapsed_s": round(elapsed_s, 4), "first_action": interface.first_action}
+        with contextlib.suppress(Exception):
+            summary["link_stats"] = interface.robot.link_stats()
+        if not interface.joint_only:
+            with contextlib.suppress(Exception):
+                summary["video_diagnostics"] = interface.video.diagnostics()
+
+        def finalize(stop_reports):
+            self.record_summary({**summary, "stop_report": stop_reports})
+            writer_error = self.close()
+            if writer_error:
+                print(f"PerfRecorder writer warning: {writer_error}")
+                return
+            try:
+                trace = load_trace(self.path)
+                report = compute_report(trace)
+                print(format_report(report))
+                print(f"Perf trace saved to: {self.path}")
+                if plot_path:
+                    print(f"Perf plot saved to: {plot_trace(trace, report, plot_path)}")
+            except Exception as exc:
+                print(f"PerfRecorder summary error: {exc}")
+
+        return finalize
 
     def record_infer(
         self,

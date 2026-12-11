@@ -145,6 +145,10 @@ class SDKH265VideoInterface:
         self.traced_drops = deque(maxlen=128)
         self._yuv_scratch = {}
 
+    @property
+    def decoder_name(self):
+        return self.opened_backend or self.name
+
     def start(self):
         if self.thread is not None:
             raise RuntimeError("Decoder already started")

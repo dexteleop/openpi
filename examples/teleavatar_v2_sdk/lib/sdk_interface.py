@@ -12,11 +12,20 @@ from .gripper import gripper_effort_to_trigger
 from .joint_safety import JointGuard
 from .joint_safety import JointLimits
 from .joint_safety import joints
-from .rollout_spool import StepRecord
 from .sdk_loader import load_sdk
 from .sdk_video_interface import SDKH265VideoInterface
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class StepRecord:
+    submit_mono_s: float
+    obs_mono_s: float
+    action: np.ndarray
+    grip_trigger: tuple[float, float]
+    state: dict
+    video: dict | None
 
 
 def fresh_joint_feedback(state, cache, stamp, now, timeout):
@@ -268,11 +277,15 @@ class SDKInterface:
             cause = self.failure or ", ".join(self.robot.events()) or "session stopped"
             raise RuntimeError(f"Output latched: {cause.removeprefix('Output latched: ')}")
 
-    def _stale_state(self, s, age):
+    def _stale_state(self, s, stamp, now):
         if self.state_mask == 192:
+            left_age, right_age = (
+                "missing" if entry is None else f"{now - entry[1]:.3f}s" for entry in self._last_fresh_joint
+            )
             return RuntimeError(
                 f"Stale joint state (seq={s['seq']}, left_fresh={bool(s['fresh_mask'] & 64)}, "
-                f"right_fresh={bool(s['fresh_mask'] & 128)}, age={age:.3f}s)"
+                f"right_fresh={bool(s['fresh_mask'] & 128)}, age={now - stamp:.3f}s, "
+                f"left_age={left_age}, right_age={right_age})"
             )
         return RuntimeError(f"Stale {self.state_name} state")
 
@@ -309,7 +322,7 @@ class SDKInterface:
                 stamp = original
         self.sequence = s["seq"], stamp
         if stamp <= 0 or not 0 <= now - stamp <= self.config.sensor_timeout:
-            raise self._stale_state(s, now - stamp)
+            raise self._stale_state(s, stamp, now)
         if motion and (s["fault_active"] or s["machine_error_code"] or s["fsm"] not in self.config.allowed_fsm):
             raise RuntimeError(
                 f"Unsafe dual-arm state fsm={s['fsm']} fault={s['fault_active']} error={s['machine_error_code']}"
@@ -323,7 +336,7 @@ class SDKInterface:
         if self.state_mask == 192:
             feedback, stamp = fresh_joint_feedback(s, self._last_fresh_joint, stamp, now, self.config.sensor_timeout)
             if feedback is None:
-                raise self._stale_state(s, now - stamp)
+                raise self._stale_state(s, stamp, now)
             s = {**s, "arm": [{**arm, "joint": joint} for arm, joint in zip(s["arm"], feedback, strict=True)]}
             return s, self._wire_state(s, info, motion), stamp
         if s["fresh_mask"] & self.state_mask == self.state_mask:
@@ -337,7 +350,7 @@ class SDKInterface:
             prev_wire, prev_stamp = self._last_fresh_ee
             if 0 <= now - prev_stamp <= self.config.sensor_timeout:
                 return s, prev_wire, prev_stamp
-        raise self._stale_state(s, now - stamp)
+        raise self._stale_state(s, stamp, now)
 
     def _gop_wait_s(self):
         if self.config.strict_video_continuity:
@@ -712,16 +725,14 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
 
     def _shape_actions(self, actions, measured):
         previous = self.previous(measured)
-        if (
-            self.config.takeoff_max_vel is not None
-            and self.phase != Phase.CONTROLLING
-            and self.dry_last is None
-            and np.any(
-                np.abs(joints(np.asarray(actions)[0]) - measured)
-                > self.config.takeoff_max_vel / self.config.control_frequency
-            )
-        ):
-            raise ValueError("Slow takeoff velocity limit")
+        takeoff_max_vel = self.config.takeoff_max_vel
+        if takeoff_max_vel is not None:
+            if self.phase == Phase.CONTROLLING or self.dry_last is not None:
+                takeoff_max_vel = None
+            elif self.config.strict_guards and np.any(
+                np.abs(joints(np.asarray(actions)[0]) - measured) > takeoff_max_vel / self.config.control_frequency
+            ):
+                raise ValueError("Slow takeoff velocity limit")
         arr = self.guard.preflight(
             actions,
             measured=measured,
@@ -729,6 +740,7 @@ class TeleavatarV2JointSDKInterface(SDKInterface):
             dt=1 / self.config.control_frequency,
             chassis=self.config.enable_chassis,
             takeoff=self.first_action is None,
+            takeoff_max_vel=takeoff_max_vel,
         )
         self._limit_chassis(arr)
         return arr

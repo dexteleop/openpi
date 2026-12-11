@@ -430,7 +430,9 @@ def _export_episode(root, raw, codec, video_decoder, *, keep_raw=None):
     canonical = root / "raw" / f"episode_{idx:06d}"
     local_run = raw.parent == canonical.parent.resolve() and raw.name.startswith("run_")
     if keep_raw is None:
-        keep_raw = not local_run or meta.get("config", {}).get("rollout_keep_raw", True)
+        config = meta.get("config", {})
+        advanced = config.get("advanced", {})
+        keep_raw = not local_run or advanced.get("rollout_keep_raw", config.get("rollout_keep_raw", True))
     importing = not local_run and raw != canonical.resolve()
     if importing:
         if raw.parent == canonical.parent.resolve():

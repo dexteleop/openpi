@@ -21,20 +21,11 @@ from .rollout_schema import _directory_lock
 from .rollout_schema import _dump
 from .rollout_schema import _native_schema
 from .rollout_schema import _write_json
+from .sdk_interface import StepRecord
 
 LOGGER = logging.getLogger(__name__)
 MAX_QUEUE_ITEMS = 4096
 MAX_VIDEO_BYTES = 64 << 20
-
-
-@dataclasses.dataclass(frozen=True)
-class StepRecord:
-    submit_mono_s: float
-    obs_mono_s: float
-    action: np.ndarray
-    grip_trigger: tuple[float, float]
-    state: dict
-    video: dict | None
 
 
 def _parameter_sets(data):
@@ -79,14 +70,14 @@ class RolloutRecorder:
 
         self.interface = interface
         self.root = Path(args.record_rollout)
-        self.fps = round(args.control_frequency)
-        self.codec = args.rollout_video_codec
-        self.keep_raw = args.rollout_keep_raw
+        self.fps = round(args.advanced.control_frequency)
+        self.codec = args.advanced.rollout_video_codec
+        self.keep_raw = args.advanced.rollout_keep_raw
         self.meta = {
             "run_id": uuid.uuid4().hex,
             "config": dataclasses.asdict(args),
             "prompt": args.prompt,
-            "control_frequency": args.control_frequency,
+            "control_frequency": args.advanced.control_frequency,
             "fps": self.fps,
             "status": "recording",
             "writer_error": None,

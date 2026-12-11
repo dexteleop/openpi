@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import time
@@ -112,8 +112,12 @@ class JointGuard:
     strict_guards: bool = False
     _last_clip_warn: float = -np.inf
     _last_slew_warn: float = -np.inf
+    clip_count: int = field(init=False)
+    slew_count: int = field(init=False)
 
     def __post_init__(self):
+        self.clip_count = 0
+        self.slew_count = 0
         for v in (
             self.max_joint_vel_rad_s,
             self.max_step_rad,
@@ -138,6 +142,7 @@ class JointGuard:
         if self.strict_guards and np.allclose(clipped, q, atol=1e-12):
             return arr
         if np.any(clipped != q):
+            self.clip_count += 1
             excess = np.abs(q - clipped)
             i, j = np.unravel_index(excess.argmax(), excess.shape)
             if excess[i, j] > 1e-12:
@@ -153,11 +158,11 @@ class JointGuard:
             arr[:, 8:15] = clipped[:, 7:]
         return arr
 
-    def _limit_slew(self, arr, q, previous, measured, step_cap, feedback_cap):
+    def _limit_slew(self, arr, q, previous, measured, step_cap, feedback_cap, first_step_cap):
         limited = q.copy()
         for i in range(len(q)):
             origin = previous if i == 0 else limited[i - 1]
-            low, high = _delta_bounds(origin, step_cap)
+            low, high = _delta_bounds(origin, first_step_cap if i == 0 else step_cap)
             if i == 0:
                 feedback_low, feedback_high = _delta_bounds(measured, feedback_cap)
                 low = np.maximum(np.maximum(low, feedback_low), self.limits.lower + self.limits.margin)
@@ -171,12 +176,14 @@ class JointGuard:
 
         excess = np.abs(q - limited)
         i, j = np.unravel_index(excess.argmax(), excess.shape)
+        if excess[i, j] > 0:
+            self.slew_count += 1
         if excess[i, j] > 1e-10:
             now = time.monotonic()
             if now - self._last_slew_warn >= 2.0:
                 self._last_slew_warn = now
                 origin = previous if i == 0 else limited[i - 1]
-                delta, cap = abs(q[i, j] - origin[j]), step_cap[j]
+                delta, cap = abs(q[i, j] - origin[j]), (first_step_cap if i == 0 else step_cap)[j]
                 if i == 0 and abs(q[0, j] - measured[j]) - feedback_cap > delta - cap:
                     delta, cap = abs(q[0, j] - measured[j]), feedback_cap
                 LOGGER.warning(
@@ -192,7 +199,9 @@ class JointGuard:
         if np.any(deviation > self.max_takeoff_dev_rad):
             raise ValueError(_fmt_joint_dev("Takeoff deviation", deviation, self.max_takeoff_dev_rad))
 
-    def preflight(self, actions, *, measured, previous, dt, chassis=False, takeoff=True):
+    def preflight(
+        self, actions, *, measured, previous, dt, chassis=False, takeoff=True, takeoff_max_vel: float | None = None
+    ):
         if not 0 < dt < np.inf:
             raise ValueError("Invalid step period")
         arr = self.sanitize_chunk(actions, chassis=chassis)
@@ -208,14 +217,19 @@ class JointGuard:
         if np.any(prev_dev > self.max_tracking_error_rad):
             raise ValueError(_fmt_joint_dev("Measured tracking deviation", prev_dev, self.max_tracking_error_rad))
         first_dev = np.abs(q[0] - measured)
-        if takeoff:
-            self.check_takeoff(first_dev)
         if not self.strict_guards:
             step_cap = np.minimum(self.max_step_rad, np.minimum(self.limits.velocity, self.max_joint_vel_rad_s) * dt)
             command_cap = self.max_takeoff_dev_rad if takeoff else self.max_command_dev_rad
-            return self._limit_slew(
-                arr, q, previous, measured, step_cap, min(self.max_tracking_error_rad, command_cap)
-            )
+            feedback_cap = min(self.max_tracking_error_rad, command_cap)
+            first_step_cap = step_cap
+            if takeoff and takeoff_max_vel is not None:
+                if not 0 < takeoff_max_vel < np.inf:
+                    raise ValueError("Invalid takeoff speed bound")
+                first_step_cap = np.minimum(step_cap, takeoff_max_vel * dt)
+                feedback_cap = min(feedback_cap, takeoff_max_vel * dt)
+            return self._limit_slew(arr, q, previous, measured, step_cap, feedback_cap, first_step_cap)
+        if takeoff:
+            self.check_takeoff(first_dev)
         if not takeoff and np.any(first_dev > self.max_command_dev_rad):
             raise ValueError(_fmt_joint_dev("Command-to-feedback deviation", first_dev, self.max_command_dev_rad))
         if np.any(first_dev > self.max_tracking_error_rad):

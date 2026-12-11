@@ -21,7 +21,7 @@ from examples.teleavatar_v2_ee_sdk.lib.sdk_interface import SDKConfig
 from examples.teleavatar_v2_ee_sdk.lib.sdk_interface import TeleavatarV2EESDKInterface
 from examples.teleavatar_v2_ee_sdk.lib.sdk_interface import feedback_poses
 from examples.teleavatar_v2_ee_sdk.lib.sdk_interface import pose_action
-from examples.teleavatar_v2_sdk.main import DeploymentSession
+from examples.teleavatar_v2_sdk.lib.session import DeploymentSession
 
 
 @dataclasses.dataclass

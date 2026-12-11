@@ -28,6 +28,8 @@ from examples.teleavatar_v2_sdk import main
 from examples.teleavatar_v2_sdk.lib import lerobot_export
 from examples.teleavatar_v2_sdk.lib import rollout_recorder as recorder
 from examples.teleavatar_v2_sdk.lib import rollout_spool
+from examples.teleavatar_v2_sdk.lib import runner
+from examples.teleavatar_v2_sdk.lib.sdk_interface import StepRecord
 from examples.teleavatar_v2_sdk.lib.sdk_video_interface import SDKH265VideoInterface
 from examples.teleavatar_v2_sdk.tests import deployment_test as deployment
 
@@ -197,8 +199,12 @@ def action(step, *, chassis):
     return values
 
 
+def test_step_record_compatibility_imports():
+    assert recorder.StepRecord is rollout_spool.StepRecord is StepRecord
+
+
 def step_record(i, packet, *, chassis=False):
-    return recorder.StepRecord(
+    return StepRecord(
         action=action(i, chassis=chassis),
         grip_trigger=(0.05, 0.55),
         state=native_state(2 * i + 1),
@@ -217,7 +223,7 @@ def dataset(tmp_path_factory, bitstream):
             root,
             samples=[native_state(i) for i in range(2 * T)],
             prompt=prompt,
-            rollout_video_codec="libx264",
+            advanced=main.AdvancedArgs(rollout_video_codec="libx264"),
             enable_chassis=bool(episode),
         )
         for packet in units[:2]:
@@ -441,14 +447,14 @@ def sdk_integers(state):
 def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, caplog, capsys, *, rtc):
     from openpi_client import websocket_client_policy
 
-    caplog.set_level("INFO", logger=main.__name__)
+    caplog.set_level("INFO", logger="examples.teleavatar_v2_sdk")
 
     args = main.Args(
         record_rollout=str(tmp_path),
         publish=True,
         rtc=rtc,
-        rollout_video_codec="libx264",
         advanced=main.AdvancedArgs(
+            rollout_video_codec="libx264",
             rtc_warmup_steps=1,
             rtc_calibration_steps=1,
             rtc_inference_delay=1,
@@ -560,6 +566,9 @@ def test_main_interrupt_stops_before_export(tmp_path, monkeypatch, bitstream, ca
     assert main.main(args) is None
     assert sum("Playback 3 steps" in msg for msg in caplog.messages) == 1
     assert "Finalizing rollout..." in caplog.messages
+    assert any("Sensors ready (seq=" in msg and "decoder=hevc)" in msg for msg in caplog.messages)
+    assert any("Smooth takeoff completed (max_dev=" in msg and "steps=" in msg and "duration=" in msg
+               for msg in caplog.messages)
     assert "StopReport" not in capsys.readouterr().out
     events = ["stop", "close", "interface.close returned", "finalize", "transcode"]
     marks = [robot.log.index(event) for event in events]
@@ -600,7 +609,7 @@ def test_run_policy_zero_step_interrupt(tmp_path, monkeypatch, dataset, *, exist
 
     client.infer = interrupt
     monkeypatch.setattr(recorder.RolloutRecorder, "finalize", lambda _: pytest.fail("finalized empty episode"))
-    assert main.run_policy(args, interface, client) is None
+    assert runner.run_policy(args, interface, client) is None
     assert robot.log.index("stop") < robot.log.index("close")
     assert {p.name: p.read_bytes() for p in (tmp_path / "meta").glob("*")} == manifests
     assert sorted((tmp_path / "raw").glob("*")) == raw_dirs
@@ -696,7 +705,7 @@ def test_interrupt_before_writer_starts(tmp_path, monkeypatch):
     ],
 )
 def test_missing_control_steps_preserve_raw(tmp_path, bitstream, steps, drops, accepted, error):
-    capture = make_recorder(tmp_path, rollout_keep_raw=False)
+    capture = make_recorder(tmp_path, advanced=main.AdvancedArgs(rollout_keep_raw=False))
     capture.start_live({})
     capture.on_video_packet(bitstream[0])
     for step in steps:
@@ -724,7 +733,7 @@ def test_interrupt_after_submit_preserves_unrecorded_step(tmp_path, monkeypatch,
 
     monkeypatch.setattr(recorder.RolloutRecorder, "record_step", interrupt_before_enqueue)
     with pytest.raises(ValueError, match="expected 1 accepted steps"):
-        main.run_policy(args, interface, deployment.Policy(args, interface, robot))
+        runner.run_policy(args, interface, deployment.Policy(args, interface, robot))
     raw, = (tmp_path / "raw").glob("run_*")
     assert json.loads((raw / "rollout_meta.json").read_text())["accepted_steps"] == 1
     assert (raw / "steps_raw.jsonl").read_bytes() == b""
@@ -735,7 +744,7 @@ def test_interrupt_after_submit_preserves_unrecorded_step(tmp_path, monkeypatch,
 
 
 def test_latch_before_submit_returns_stops_playback(tmp_path, monkeypatch):
-    args = main.Args(record_rollout=str(tmp_path), publish=True, smooth_takeoff=False)
+    args = main.Args(record_rollout=str(tmp_path), publish=True, advanced=main.AdvancedArgs(smooth_takeoff=False))
     interface, robot, video = deployment.rig(args)
     robot.state_edit = sdk_integers
     robot.link_stats = video.diagnostics = dict
@@ -747,7 +756,7 @@ def test_latch_before_submit_returns_stops_playback(tmp_path, monkeypatch):
 
     monkeypatch.setattr(robot, "submit", submit_then_latch)
     with pytest.raises(RuntimeError, match="Output latched during transition"):
-        main.run_policy(args, interface, deployment.Policy(args, interface, robot))
+        runner.run_policy(args, interface, deployment.Policy(args, interface, robot))
     assert len(robot.writes) == 1
     assert robot.halted
     assert not list((tmp_path / "raw").iterdir())
@@ -763,7 +772,7 @@ def test_mid_gop_without_repeated_headers(tmp_path):
     complete = b"".join(headers.values()) + units[6]["data"]
     for nal in headers.values():
         assert recorder._preroll_data(nal + units[6]["data"], headers) == complete
-    capture = make_recorder(tmp_path, rollout_video_codec="libx264")
+    capture = make_recorder(tmp_path, advanced=main.AdvancedArgs(rollout_video_codec="libx264"))
     for packet in units[:8]:
         capture.on_video_packet(packet)
     capture.start_live({})
@@ -808,7 +817,7 @@ def test_finalize_after_sigkill(tmp_path, bitstream):
     assert raw.name == "run_" + interrupted["run_id"][:12]
 
     # The next run takes episode 0 while the interrupted spool awaits recovery.
-    following = make_recorder(tmp_path, rollout_keep_raw=False, rollout_video_codec="libx264")
+    following = make_recorder(tmp_path, advanced=main.AdvancedArgs(rollout_keep_raw=False, rollout_video_codec="libx264"))
     following.start_live({})
     following.on_video_packet(bitstream[0])
     following.record_step(0, "rtc", step_record(0, bitstream[0]))
@@ -836,7 +845,7 @@ def test_finalize_after_sigkill(tmp_path, bitstream):
 
 @pytest.mark.parametrize("keep_raw", [False, True])
 def test_resume_interrupted_raw_commit(tmp_path, monkeypatch, bitstream, keep_raw):
-    capture = make_recorder(tmp_path, rollout_keep_raw=keep_raw, rollout_video_codec="libx264")
+    capture = make_recorder(tmp_path, advanced=main.AdvancedArgs(rollout_keep_raw=keep_raw, rollout_video_codec="libx264"))
     capture.start_live({})
     run = capture.raw
     packet = bitstream[0]
@@ -877,7 +886,7 @@ def test_finalize_rejects_malformed_jsonl(dataset, tmp_path, name, status, tail)
 
 def test_clipped_gripper_round_trip(tmp_path, bitstream):
     joint_policy, _ = deployment.wire_policies()
-    capture = make_recorder(tmp_path, rollout_video_codec="libx264")
+    capture = make_recorder(tmp_path, advanced=main.AdvancedArgs(rollout_video_codec="libx264"))
     packet = bitstream[0]
     ctx = step_record(0, packet)
     command = ctx.action.copy()
@@ -971,8 +980,8 @@ def test_full_range_bt709_export(tmp_path):
     [
         (["--observe-only"], "policy playback"),
         (["--publish", "--advanced.hold-only"], "policy playback"),
-        (["--control-frequency", "44.5"], "integer control frequency"),
-        (["--rollout-video-codec", "vp9"], "Invalid --rollout-video-codec"),
+        (["--advanced.control-frequency", "44.5"], "integer control frequency"),
+        (["--advanced.rollout-video-codec", "vp9"], "Invalid --advanced.rollout-video-codec"),
     ],
 )
 def test_cli_validation(flags, message, monkeypatch, tmp_path):
@@ -1193,7 +1202,7 @@ def test_small_frame_video_stats():
 
 def test_live_enqueue_p99_and_export_throughput(tmp_path, bitstream, monkeypatch):
     ticks = 320
-    capture = make_recorder(tmp_path, samples=[], rollout_keep_raw=True)
+    capture = make_recorder(tmp_path, samples=[], advanced=main.AdvancedArgs(rollout_keep_raw=True))
     flushed = threading.Event()
     write_table = pq.ParquetWriter.write_table
 
@@ -1261,9 +1270,12 @@ def test_rollout_exports_mp4_on_clean_post_latch_abort(tmp_path, monkeypatch, bi
         record_rollout=str(tmp_path),
         publish=True,
         rtc=False,
-        smooth_takeoff=False,
-        rollout_video_codec="libx264",
-        advanced=main.AdvancedArgs(sensor_timeout=5, max_sensor_skew=5),
+        advanced=main.AdvancedArgs(
+            smooth_takeoff=False,
+            rollout_video_codec="libx264",
+            sensor_timeout=5,
+            max_sensor_skew=5,
+        ),
     )
     robot = deployment.FakeRobot(time.monotonic)
     robot.state_edit = sdk_integers
@@ -1326,9 +1338,12 @@ def test_rollout_skips_export_and_prints_hint_when_not_disconnected(
         record_rollout=str(tmp_path),
         publish=True,
         rtc=False,
-        smooth_takeoff=False,
-        rollout_video_codec="libx264",
-        advanced=main.AdvancedArgs(sensor_timeout=5, max_sensor_skew=5),
+        advanced=main.AdvancedArgs(
+            smooth_takeoff=False,
+            rollout_video_codec="libx264",
+            sensor_timeout=5,
+            max_sensor_skew=5,
+        ),
     )
     robot = deployment.FakeRobot(time.monotonic)
     robot.state_edit = sdk_integers
@@ -1380,7 +1395,7 @@ def test_rollout_skips_export_and_prints_hint_when_not_disconnected(
 def test_rollout_takeoff_abort_leaves_no_episode_and_allows_next_run(tmp_path, monkeypatch, bitstream):
     from openpi_client import websocket_client_policy
 
-    monkeypatch.setattr(main, "wait_tick", lambda _deadline: time.monotonic())
+    monkeypatch.setattr(runner, "wait_tick", lambda _deadline: time.monotonic())
     iface_cls = main.TeleavatarV2JointSDKInterface
 
     def make_env(*, strict=False):
@@ -1389,12 +1404,15 @@ def test_rollout_takeoff_abort_leaves_no_episode_and_allows_next_run(tmp_path, m
             record_rollout=str(tmp_path),
             publish=True,
             rtc=False,
-            smooth_takeoff=True,
-            takeoff_ramp_vel=1.0,
-            rollout_video_codec="libx264",
             max_steps=2,
-            open_loop_horizon=4,
-            advanced=main.AdvancedArgs(sensor_timeout=5, max_sensor_skew=5),
+            advanced=main.AdvancedArgs(
+                smooth_takeoff=True,
+                takeoff_ramp_vel=1.0,
+                rollout_video_codec="libx264",
+                open_loop_horizon=4,
+                sensor_timeout=5,
+                max_sensor_skew=5,
+            ),
         )
         robot = deployment.FakeRobot(time.monotonic)
         robot.state_edit = sdk_integers
